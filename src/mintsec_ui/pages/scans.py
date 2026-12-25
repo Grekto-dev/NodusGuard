@@ -21,7 +21,7 @@ from mintsec_ui.dialogs.quarantine_restore import (  # noqa: E402
     confirm_quarantine,
     restore_quarantine_interactive,
 )
-from mintsec_ui.i18n import format_ui_bytes, format_ui_datetime, tr  # noqa: E402
+from mintsec_ui.i18n import format_ui_bytes, format_ui_datetime, localize_text, tr  # noqa: E402
 from mintsec_ui.widgets import (  # noqa: E402
     clear_container,
     make_empty_state,
@@ -29,6 +29,24 @@ from mintsec_ui.widgets import (  # noqa: E402
     make_illustration,
     make_pill,
 )
+
+
+def summarize_scan_result(result: ScanResult) -> str:
+    """Resumo de uma linha usado na página, no banner e nos logs."""
+    if result.incomplete:
+        return tr(
+            "scans.incomplete_status",
+            items=result.items_scanned,
+            unverified=len(result.unverified_items),
+        )
+    if result.items_unchanged:
+        return tr(
+            "scans.done_incremental_status",
+            items=result.items_scanned,
+            unchanged=result.items_unchanged,
+            detections=len(result.detections),
+        )
+    return tr("scans.done_status", items=result.items_scanned, detections=len(result.detections))
 
 
 class ScansPage(Gtk.Box):
@@ -877,13 +895,7 @@ class ScansPage(Gtk.Box):
             return False
 
         self._last_result = result
-        summary = tr("scans.done_status", items=result.items_scanned, detections=len(result.detections))
-        if result.incomplete:
-            summary = tr(
-                "scans.incomplete_status",
-                items=result.items_scanned,
-                unverified=len(result.unverified_items),
-            )
+        summary = summarize_scan_result(result)
         self.scan_status_lbl.set_text(summary)
         self._render_scan_result(result)
         try:
@@ -930,7 +942,7 @@ class ScansPage(Gtk.Box):
             unv_list.get_style_context().add_class("mintsec-card")
             unv_list.set_no_show_all(True)
             for item in result.unverified_items[:25]:
-                lbl = Gtk.Label(label=f"{item['path']} — {item['reason']}", xalign=0.0)
+                lbl = Gtk.Label(label=f"{item['path']} — {localize_text(item['reason'])}", xalign=0.0)
                 lbl.set_line_wrap(True)
                 lbl.get_style_context().add_class("mintsec-muted")
                 unv_list.pack_start(lbl, False, False, 0)

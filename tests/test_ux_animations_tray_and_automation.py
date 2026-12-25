@@ -301,7 +301,7 @@ class UxAutomationBackendTests(unittest.TestCase):
             ctrl, _runner, _target, _db_dir = _make_controller(Path(tmp))
             ctrl.antimalware.runner = _ManyErrorsRunner(Path(tmp))
             ctrl.antimalware.estimate_scan_total = lambda *_a, **_kw: (1, True)  # type: ignore[method-assign]
-            res = ctrl.antimalware.run_scan(scope="quick")
+            res = ctrl.antimalware.run_scan(scope="quick", incremental=False)
             self.assertEqual(len(res.inaccessible_items), 201)
             self.assertIn("+50", res.inaccessible_items[-1]["reason"])
 

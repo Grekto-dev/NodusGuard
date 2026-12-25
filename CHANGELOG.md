@@ -5,6 +5,27 @@ All notable changes to **NodusGuard** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-25
+
+### Added
+- **Incremental Quick Scans**:
+  - Quick scans now read only files that are new, changed, or due for a recheck, instead of rereading Downloads, Desktop, and Documents in full every time. A file counts as unchanged only when its inode, size, modification time, and kernel-maintained change time (`ctime`) all match a previous clean result.
+  - When new virus definitions arrive, files changed in the last 3 days are rechecked immediately and all others in rotation, within about a week with daily scans.
+  - Only files ClamAV explicitly reported as clean are remembered. Detections, unreadable files, files modified during the scan, ambiguous file names, and files on filesystems without a trustworthy `ctime` (FAT, NTFS, network shares) are always read again. Changing scan limits or upgrading ClamAV discards the cache.
+  - Progress is saved in batches of 5,000 files, so an interrupted quick scan does not start over.
+  - Home, full system, and custom folder scans never use the cache and still read everything.
+
+### Fixed
+- **Automatic Virus Database Updates**: the **Automatic database updates** switch was saved but never acted on, so definitions were only refreshed by hand. NodusGuard now checks for new signatures every 12 hours while it is running, retries failures every 3 hours, updates before a due scan, and stands aside when the system `clamav-freshclam` service is active.
+  - Uses a dedicated Polkit action (`org.mintsecurity.antimalware.auto-update-db`) that needs no password in the active local session, takes no parameters, and is rate-limited by the root service. Manual updates still require administrator authorization.
+- **Background Scan Records**: automatic scans now log their result, appear as automatic in Activity, and are attributed to NodusGuard rather than to the user.
+- **Files Missed After a Paused Scan**: ClamAV stops reading a file after 120 seconds of wall-clock time and still reports it as clean. Pausing the scan or suspending the PC could trigger this. The limit is now 30 minutes, and a file that reaches it is reported as unverified in every scan type.
+- Files ClamAV could not process because of an internal error, such as a full temporary disk, are now reported as unverified.
+- A scan finishing after a database update no longer overwrites the update timestamp.
+- Successful database updates no longer show harmless FreshClam warnings as if they were errors in **Settings → Logs**.
+- Folders that cannot be opened during a quick scan are now reported as unverified instead of being skipped silently.
+- Translated scan results that still appeared in Portuguese in the English history.
+
 ## [0.2.6] - 2026-11-28
 
 ### Fixed

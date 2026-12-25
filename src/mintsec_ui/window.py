@@ -3,18 +3,19 @@
 from __future__ import annotations
 
 import gc
-import threading
+import time
 from typing import Any
 
 import gi
 
 gi.require_version("Gdk", "3.0")
 gi.require_version("Gtk", "3.0")
-from gi.repository import Gdk, GLib, Gtk  # noqa: E402
+from gi.repository import Gdk, Gio, GLib, Gtk  # noqa: E402
 
 from mintsec import APP_NAME  # noqa: E402
 from mintsec.formatting import build_error_report, format_error_message  # noqa: E402
-from mintsec.services.catalog import SuiteController  # noqa: E402
+from mintsec.services.antimalware import ScanResult  # noqa: E402
+from mintsec.services.catalog import AUTO_DB_RETRY, SuiteController  # noqa: E402
 from mintsec_ui.a11y import set_accessible  # noqa: E402
 from mintsec_ui.actions import run_ui_task  # noqa: E402
 from mintsec_ui.dialogs.confirm import ask_action_confirmation  # noqa: E402
@@ -30,7 +31,7 @@ from mintsec_ui.pages.notifications import NotificationsPage  # noqa: E402
 from mintsec_ui.pages.protections import ProtectionsPage  # noqa: E402
 from mintsec_ui.pages.quarantine import QuarantinePage  # noqa: E402
 from mintsec_ui.pages.recovery import RecoveryPage  # noqa: E402
-from mintsec_ui.pages.scans import ScansPage  # noqa: E402
+from mintsec_ui.pages.scans import ScansPage, summarize_scan_result  # noqa: E402
 from mintsec_ui.pages.settings import SettingsPage  # noqa: E402
 from mintsec_ui.theme import ThemeManager  # noqa: E402
 from mintsec_ui.tray import NodusGuardTray  # noqa: E402
@@ -58,6 +59,9 @@ _ALL_NAV_ITEMS = (
 )
 
 
+_AUTO_SCAN_RETRY_SECONDS = 3600.0
+
+
 class SuiteWindow(Gtk.ApplicationWindow):
     """Janela principal do NodusGuard com decoração nativa (SSD) e navegação instantânea."""
 
@@ -83,6 +87,9 @@ class SuiteWindow(Gtk.ApplicationWindow):
         self._high_contrast = False
         self._auto_scanning = False
         self._updating_db = False
+        # Em memória: com o disco cheio, a tentativa não chega a ser gravada no estado
+        self._auto_update_not_before = 0.0
+        self._auto_scan_not_before = 0.0
         self._use_system_titlebar: bool | None = None
         self._csd_headerbar: Gtk.HeaderBar | None = None
         self._anim_sig: int | None = None
@@ -1027,36 +1034,79 @@ class SuiteWindow(Gtk.ApplicationWindow):
             return False
         if self.controller.check_pause_expiry():
             self.refresh_all(force=False)
+        if self._updating_db:
+            return True  # a verificação espera a base nova
+        now = time.monotonic()
+        if (
+            now >= self._auto_update_not_before
+            and self._network_available()
+            and self.controller.is_auto_db_update_due()
+        ):
+            self._auto_update_not_before = now + AUTO_DB_RETRY.total_seconds()
+            self._start_auto_db_update()
+            return True
         if (
             not self.scans_page._scanning
             and not self._auto_scanning
+            and now >= self._auto_scan_not_before
             and self.controller.is_auto_scan_due()
         ):
-            self._auto_scanning = True
-            tid = self.begin_activity(tr("win.activity_auto_scan"), category="antimalware")
-
-            def _bg_scan() -> None:
-                scan_err = ""
-                try:
-                    self.controller.antimalware.run_scan(scope="quick")
-                except Exception as exc:  # noqa: BLE001
-                    scan_err = format_error_message(exc)
-                finally:
-                    def _done_auto() -> bool:
-                        self._auto_scanning = False
-                        if not self._destroyed:
-                            self.end_activity(
-                                tid,
-                                status="error" if scan_err else "ok",
-                                detail=scan_err,
-                            )
-                            self.refresh_all(force=True)
-                        return False
-
-                    GLib.idle_add(_done_auto)
-
-            threading.Thread(target=_bg_scan, daemon=True).start()
+            self._start_auto_scan()
         return True
+
+    @staticmethod
+    def _network_available() -> bool:
+        return bool(Gio.NetworkMonitor.get_default().get_network_available())
+
+    def _start_auto_db_update(self) -> None:
+        """Busca assinaturas novas sem senha nem diálogos; o resultado aparece nos logs."""
+        self._updating_db = True
+        home_btn = getattr(self.home_page, "update_db_btn", None)
+        if home_btn is not None:
+            home_btn.set_sensitive(False)
+
+        def _finished(_result: Any) -> None:
+            self._updating_db = False
+            if home_btn is not None:
+                home_btn.set_sensitive(True)
+            if hasattr(self.home_page, "invalidate_render_cache"):
+                self.home_page.invalidate_render_cache()
+            self.refresh_all(force=True)
+
+        run_ui_task(
+            self,
+            self.controller.run_auto_db_update,
+            on_success=_finished,
+            on_error=_finished,
+            activity_label=tr("win.activity_update_db"),
+            category="antimalware",
+        )
+
+    def _start_auto_scan(self) -> None:
+        self._auto_scanning = True
+
+        def _finished(outcome: ScanResult | Exception) -> None:
+            self._auto_scanning = False
+            if isinstance(outcome, ScanResult):
+                needs_review = bool(outcome.detections or outcome.incomplete)
+                self.controller.log_event(
+                    "WARNING" if needs_review else "INFO",
+                    "antimalware",
+                    summarize_scan_result(outcome),
+                    source="clamscan",
+                )
+            else:
+                self._auto_scan_not_before = time.monotonic() + _AUTO_SCAN_RETRY_SECONDS
+            self.refresh_all(force=True)
+
+        run_ui_task(
+            self,
+            lambda: self.controller.antimalware.run_scan(scope="quick", initiated_by="schedule"),
+            on_success=_finished,
+            on_error=_finished,
+            activity_label=tr("win.activity_auto_scan"),
+            category="antimalware",
+        )
 
     def quit_application(self) -> None:
         self._quitting = True

@@ -15,6 +15,7 @@ from mintsec.contracts import ensure_private_dir
 from mintsec.history import HistoryStore
 from mintsec.incident import IncidentManager
 from mintsec.pending import PendingStore
+from mintsec.services.antimalware import AUTO_UPDATE_ACTION
 from mintsec.services.catalog import SuiteController
 
 
@@ -63,6 +64,8 @@ def _authorize_dbus_call(
     bus_obj: Any,
     action_id: str,
     sender: str | None,
+    *,
+    allow_interaction: bool = True,
 ) -> int | None:
     """Autentica o chamador D-Bus real via sender_bus_name no Polkit."""
     if not sender:
@@ -71,7 +74,12 @@ def _authorize_dbus_call(
         uid: int | None = None
     else:
         uid = authorizer.get_dbus_caller_uid(sender, bus=bus_obj)
-    authorizer.require(action_id, sender_bus_name=sender, caller_uid=uid)
+    authorizer.require(
+        action_id,
+        sender_bus_name=sender,
+        caller_uid=uid,
+        allow_interaction=allow_interaction,
+    )
     return uid
 
 
@@ -233,6 +241,28 @@ class ModuleDBusService:
                     )
                     res = service.update_signatures(caller_uid=uid, preauthorized=True)
                     return json.dumps(res, ensure_ascii=False)
+                except Exception as exc:
+                    _raise_dbus_error(exc)
+
+            @dbus.service.method(
+                manifest.dbus_bus_name,
+                in_signature="",
+                out_signature="s",
+                sender_keyword="sender",
+            )
+            def AutoUpdateSignatures(inner_self, sender: str | None = None) -> str:
+                inner_self._touch()
+                try:
+                    if module_id != "antimalware":
+                        raise ValueError("AutoUpdateSignatures só é suportado pelo módulo antimalware.")
+                    _authorize_dbus_call(
+                        authorizer,
+                        bus_obj,
+                        AUTO_UPDATE_ACTION,
+                        sender,
+                        allow_interaction=False,
+                    )
+                    return json.dumps(service.auto_update_signatures(preauthorized=True), ensure_ascii=False)
                 except Exception as exc:
                     _raise_dbus_error(exc)
 
@@ -417,6 +447,7 @@ def main(argv: list[str] | None = None) -> int:
         result = controller.antimalware.run_scan(
             scope=str(sched["scope"]),
             paths=sched.get("paths") or None,
+            initiated_by="schedule",
         )
         print(json.dumps(result.to_dict(), ensure_ascii=False))
         return 0

@@ -169,6 +169,17 @@ class SystemModuleClient:
                     raise RuntimeError(_DBUS_SERVICE_UNAVAILABLE_MSG) from exc
         return local_service.update_signatures()
 
+    def auto_update_antimalware_signatures(self, local_service: Any) -> dict[str, Any]:
+        if is_system_bus_mode():
+            try:
+                return self.call_dbus("antimalware", "AutoUpdateSignatures", timeout=180.0)
+            except Exception as exc:
+                if not _is_bus_unavailable_error(exc):
+                    raise
+                if _disallow_unprivileged_fallback(local_service):
+                    raise RuntimeError(_DBUS_SERVICE_UNAVAILABLE_MSG) from exc
+        return local_service.auto_update_signatures()
+
     def allow_firewall_preset(
         self,
         preset_id: str,

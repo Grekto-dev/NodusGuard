@@ -238,7 +238,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "scans.hero_title": "Scan your files",
         "scans.hero_desc": "Checks your main folders or any folder you choose for threats.",
         "scans.btn_quick": "Quick scan",
-        "scans.btn_quick_desc": "Scans Downloads, Desktop, and Documents.",
+        "scans.btn_quick_desc": "Scans new, changed, and due files in Downloads, Desktop, and Documents.",
         "scans.btn_choose": "Choose folder…",
         "scans.btn_choose_a11y": "Choose file or folder",
         "scans.btn_choose_desc": "Selects a specific path to scan.",
@@ -247,7 +247,10 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "scans.spot_a11y": "File scan illustration",
         "scans.more_expander": "More scan options",
         "scans.more_expander_desc": "Shows full home-folder scan options.",
-        "scans.scope_note": "Full scan checks your entire home folder without asking for an administrator password.",
+        "scans.scope_note": (
+            "Quick scan skips files already checked that have not changed, and rechecks them within about a week. "
+            "Full scan reads your entire home folder every time, without asking for an administrator password."
+        ),
         "scans.btn_full": "Full home folder scan",
         "scans.btn_full_a11y": "Full scan",
         "scans.btn_full_desc": "Scans your entire home folder.",
@@ -288,6 +291,9 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "scans.running_banner": "Scan in progress ({count} item(s) scanned)…",
         "scans.failed_status": "Scan failed: {err}",
         "scans.unknown_err": "Unknown error",
+        "scans.done_incremental_status": (
+            "Finished: {items} item(s) scanned, {unchanged} unchanged since the last check, {detections} detection(s)."
+        ),
         "scans.done_status": "Finished: {items} item(s) scanned, {detections} detection(s).",
         "scans.incomplete_status": "Incomplete scan: {items} scanned, {unverified} item(s) could not be checked.",
         "scans.unverified_btn": "View unverified items ({count})",
@@ -857,7 +863,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "settings.interval_daily": "Daily (recommended)",
         "settings.interval_weekly": "Weekly",
         "settings.auto_db_row": "Automatic database updates",
-        "settings.auto_db_desc": "Keep malware signatures up to date automatically.",
+        "settings.auto_db_desc": "Checks for new malware signatures twice a day while NodusGuard is running, without asking for a password.",
         "settings.dnd_row": "Do Not Disturb mode",
         "settings.dnd_desc": "Mute desktop pop-up notifications while logging alerts in Notifications.",
         "settings.game_mode_row": "Game Mode",
@@ -1173,7 +1179,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "scans.hero_title": "Verificar seus arquivos",
         "scans.hero_desc": "Procura ameaças nas suas pastas principais ou em qualquer pasta que você escolher.",
         "scans.btn_quick": "Verificação rápida",
-        "scans.btn_quick_desc": "Verifica Downloads, Área de Trabalho e Documentos.",
+        "scans.btn_quick_desc": "Verifica arquivos novos, alterados ou com releitura prevista em Downloads, Área de Trabalho e Documentos.",
         "scans.btn_choose": "Escolher pasta…",
         "scans.btn_choose_a11y": "Escolher arquivo ou pasta",
         "scans.btn_choose_desc": "Seleciona caminho específico para verificar.",
@@ -1182,7 +1188,10 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "scans.spot_a11y": "Ilustração de verificação de arquivos",
         "scans.more_expander": "Outras opções de verificação",
         "scans.more_expander_desc": "Mostra opções para verificar toda a pasta pessoal.",
-        "scans.scope_note": "A verificação completa analisa toda a sua pasta pessoal (sem exigir senha de administrador).",
+        "scans.scope_note": (
+            "A verificação rápida pula arquivos já verificados que não mudaram e os relê em cerca de uma semana. "
+            "A completa lê toda a sua pasta pessoal sempre, sem exigir senha de administrador."
+        ),
         "scans.btn_full": "Verificação completa da pasta pessoal",
         "scans.btn_full_a11y": "Verificação completa",
         "scans.btn_full_desc": "Verifica toda a pasta pessoal.",
@@ -1223,6 +1232,10 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "scans.running_banner": "Verificação em andamento ({count} itens lidos)…",
         "scans.failed_status": "Falha na verificação: {err}",
         "scans.unknown_err": "Erro desconhecido",
+        "scans.done_incremental_status": (
+            "Concluída: {items} item(ns) lido(s), {unchanged} sem alteração desde a última verificação, "
+            "{detections} detecção(ões)."
+        ),
         "scans.done_status": "Concluída: {items} item(ns) lido(s), {detections} detecção(ões).",
         "scans.incomplete_status": "Verificação incompleta: {items} lido(s), {unverified} item(ns) não verificado(s).",
         "scans.unverified_btn": "Ver itens não verificados ({count})",
@@ -1792,7 +1805,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "settings.interval_daily": "Diariamente (recomendado)",
         "settings.interval_weekly": "Semanalmente",
         "settings.auto_db_row": "Atualização automática dos bancos",
-        "settings.auto_db_desc": "Mantém as assinaturas de malware atualizadas automaticamente.",
+        "settings.auto_db_desc": "Busca novas assinaturas de malware duas vezes por dia com o NodusGuard aberto, sem pedir senha.",
         "settings.dnd_row": "Modo Não Perturbe",
         "settings.dnd_desc": "Silencia notificações pop-up mantendo o histórico em Notificações.",
         "settings.game_mode_row": "Modo de Jogo",
@@ -1969,6 +1982,9 @@ _PT_TO_EN_EXACT: dict[str, str] = {
     "Falha ao atualizar definições ClamAV": "Failed to update ClamAV definitions",
     "FreshClam concluído com sucesso.": "FreshClam completed successfully.",
     "Recomendações aplicadas automaticamente": "Recommendations applied automatically",
+    "Sem resposta do ClamAV.": "No result from ClamAV.",
+    "Tempo limite de leitura atingido.": "Scan time limit reached.",
+    "Cancelada ou com itens não verificados.": "Cancelled or with unverified items.",
     "Varredura pausada": "Scan paused",
     "Varredura retomada": "Scan resumed",
     "Varredura cancelada": "Scan cancelled",
@@ -2048,6 +2064,30 @@ _PT_TO_EN_PATTERNS: tuple[tuple[re.Pattern[str], Any], ...] = (
     (re.compile(r"^Observação passiva na interface (.+)$"), lambda m: f"Passive observation on interface {localize_text(m.group(1), 'en')}"),
     (re.compile(r"^(.+) · Proteção contra gravação em disco de sistema, swap, LUKS, LVM e RAID ativa\.$"), lambda m: f"{m.group(1)} · Write protection for system disks, swap, LUKS, LVM, and RAID is active."),
     (re.compile(r"^Alvos: (.+)$"), lambda m: f"Targets: {m.group(1)}"),
+    (
+        re.compile(r"^Verificação (automática )?(\w+) \((\d+) item\(ns\)\)$"),
+        lambda m: f"{'Automatic ' if m.group(1) else ''}{m.group(2)} scan ({m.group(3)} item(s))",
+    ),
+    (re.compile(r"^Concluída com (\d+) detecção\(ões\)\.$"), lambda m: f"Finished with {m.group(1)} detection(s)."),
+    (re.compile(r"^(\d+) arquivo\(s\) sem alteração$"), lambda m: f"{m.group(1)} unchanged file(s)"),
+    (
+        re.compile(r"^Concluída: (\d+) item\(ns\) lido\(s\), (\d+) detecção\(ões\)\.$"),
+        lambda m: f"Finished: {m.group(1)} item(s) scanned, {m.group(2)} detection(s).",
+    ),
+    (
+        re.compile(
+            r"^Concluída: (\d+) item\(ns\) lido\(s\), (\d+) sem alteração desde a última verificação, "
+            r"(\d+) detecção\(ões\)\.$"
+        ),
+        lambda m: (
+            f"Finished: {m.group(1)} item(s) scanned, {m.group(2)} unchanged since the last check, "
+            f"{m.group(3)} detection(s)."
+        ),
+    ),
+    (
+        re.compile(r"^Verificação incompleta: (\d+) lido\(s\), (\d+) item\(ns\) não verificado\(s\)\.$"),
+        lambda m: f"Incomplete scan: {m.group(1)} scanned, {m.group(2)} item(s) could not be checked.",
+    ),
     (re.compile(r"^Assinatura: (.+)$"), lambda m: f"Detection: {m.group(1)}"),
     (re.compile(r"^Origem: (.+)$"), lambda m: f"Source: {m.group(1)}"),
     (re.compile(r"^(.+): (.+) -> ok$"), lambda m: f"{localize_text(m.group(1), 'en')} -> ok"),
@@ -2060,6 +2100,23 @@ _EN_TO_PT_PATTERNS: tuple[tuple[re.Pattern[str], Any], ...] = (
     (re.compile(r"^Protection paused \((.+)\)$"), lambda m: f"Proteção pausada ({m.group(1)})"),
     (re.compile(r"^App allowed in firewall: (.+)$"), lambda m: f"Aplicativo liberado no firewall: {m.group(1)}"),
     (re.compile(r"^Scan started \((.+)\)$"), lambda m: f"Varredura iniciada ({m.group(1)})"),
+    (
+        re.compile(r"^Finished: (\d+) item\(s\) scanned, (\d+) detection\(s\)\.$"),
+        lambda m: f"Concluída: {m.group(1)} item(ns) lido(s), {m.group(2)} detecção(ões).",
+    ),
+    (
+        re.compile(
+            r"^Finished: (\d+) item\(s\) scanned, (\d+) unchanged since the last check, (\d+) detection\(s\)\.$"
+        ),
+        lambda m: (
+            f"Concluída: {m.group(1)} item(ns) lido(s), {m.group(2)} sem alteração desde a última verificação, "
+            f"{m.group(3)} detecção(ões)."
+        ),
+    ),
+    (
+        re.compile(r"^Incomplete scan: (\d+) scanned, (\d+) item\(s\) could not be checked\.$"),
+        lambda m: f"Verificação incompleta: {m.group(1)} lido(s), {m.group(2)} item(ns) não verificado(s).",
+    ),
 )
 
 

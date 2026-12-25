@@ -46,6 +46,17 @@
     </defaults>
   </action>
 
+  <!-- Só baixa a base oficial já configurada: sem parâmetros e com frequência limitada pelo serviço -->
+  <action id="org.mintsecurity.antimalware.auto-update-db">
+    <description>Atualizar periodicamente as assinaturas de antivírus com FreshClam</description>
+    <message>Autentique para permitir a atualização automática da base do ClamAV.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+  </action>
+
   <!-- Ações destrutivas: autorização SEM retenção (auth_admin) -->
   <action id="org.mintsecurity.recovery.overwrite">
     <description>Sobrescrever arquivos ou restaurar sistema em modo administrativo</description>

@@ -38,6 +38,9 @@ from mintsec.power import execute_post_scan_action as run_post_scan_power_action
 from mintsec.runner import CommandRunner, SubprocessRunner
 
 SYSTEM_PRIVILEGED_MODULES = frozenset({"firewall", "browsing"})
+# O ClamAV publica uma base por dia; 12 h garante pegá-la mesmo em PCs ligados por pouco tempo.
+AUTO_DB_UPDATE_HOURS = 12.0
+AUTO_DB_RETRY = timedelta(hours=3)
 from mintsec.services.antimalware import AntimalwareService
 from mintsec.services.base import ModuleService
 from mintsec.services.browsing import BrowsingService
@@ -604,11 +607,17 @@ class SuiteController:
         """Atualiza assinaturas ClamAV com FreshClam via serviço root quando instalado."""
         if self._use_system_bus():
             res = self.dbus_client.update_antimalware_signatures(self.antimalware)
-            ok = bool(res.get("ok"))
+        else:
+            res = self.antimalware.update_signatures()
+        return self._finish_signature_update(res)
+
+    def _finish_signature_update(self, res: dict[str, Any]) -> dict[str, Any]:
+        """Registra no histórico e nos logs do usuário o resultado do FreshClam."""
+        ok = bool(res.get("ok"))
+        if self._use_system_bus():
+            # O serviço root tem estado e histórico próprios; aqui fica a cópia do usuário
             if ok:
-                am_state = self.antimalware._load_state()
-                am_state["last_signature_update_at"] = now_iso()
-                self.antimalware._save_state(am_state)
+                self.antimalware.update_state(last_signature_update_at=now_iso())
             self.history_store.record(
                 module_id="antimalware",
                 action="Atualização de assinaturas ClamAV",
@@ -621,26 +630,69 @@ class SuiteController:
                 actor="suite",
                 evidence=str(res.get("stdout") or "").strip()[:300],
             )
-            self.invalidate_cache("antimalware")
-            self.log_event(
-                "INFO" if ok else "ERROR",
-                "antimalware",
-                "Atualização de definições ClamAV concluída" if ok else "Falha ao atualizar definições ClamAV",
-                details=str(res.get("stderr") or res.get("stdout") or "").strip()[:500],
-                source="freshclam",
-            )
-            return res
-        res = self.antimalware.update_signatures()
-        ok = bool(res.get("ok"))
         self.invalidate_cache("antimalware")
+        # Em caso de sucesso o stderr só traz avisos (ex.: clamd ausente) que pareciam falha
+        out, err = str(res.get("stdout") or "").strip(), str(res.get("stderr") or "").strip()
         self.log_event(
             "INFO" if ok else "ERROR",
             "antimalware",
             "Atualização de definições ClamAV concluída" if ok else "Falha ao atualizar definições ClamAV",
-            details=str(res.get("stderr") or res.get("stdout") or "").strip()[:500],
+            details=((out or err) if ok else (err or out))[:500],
             source="freshclam",
         )
         return res
+
+    def is_auto_db_update_due(self, *, now: datetime | None = None) -> bool:
+        """Verifica se já é hora de buscar assinaturas novas automaticamente."""
+        cfg = self.config_store.load()
+        if not cfg.auto_db_update_enabled or cfg.is_protection_paused_now() or cfg.game_mode:
+            return False
+        state = self.antimalware._load_state()
+        if not (state.get("enabled") or cfg.enabled_modules.get("antimalware")):
+            return False
+        if self.antimalware.runner.which("freshclam") is None:
+            return False
+        ref = now or datetime.now().astimezone()
+        try:
+            last_attempt = datetime.fromisoformat(str(state.get("last_auto_update_attempt_at") or "")).astimezone()
+        except ValueError:
+            last_attempt = None
+        if last_attempt is not None and timedelta(0) <= ref - last_attempt < AUTO_DB_RETRY:
+            return False
+        sig = self.antimalware.signature_status(state)
+        return not sig["available"] or float(sig["age_hours"]) >= AUTO_DB_UPDATE_HOURS
+
+    def run_auto_db_update(self) -> dict[str, Any]:
+        """Atualiza assinaturas em segundo plano; falhas vão para os logs, nunca para diálogos."""
+        attempted_at = now_iso()
+        try:
+            if self._system_freshclam_active():
+                self.antimalware.update_state(last_auto_update_attempt_at=attempted_at)
+                return {"ok": True, "skipped": True, "reason": "system_updater_active"}
+            if self._use_system_bus():
+                self.antimalware.update_state(last_auto_update_attempt_at=attempted_at)
+                res = self.dbus_client.auto_update_antimalware_signatures(self.antimalware)
+            else:
+                # Fora do modo instalado o próprio serviço local registra a tentativa
+                res = self.antimalware.auto_update_signatures()
+        except Exception as exc:  # noqa: BLE001
+            self.antimalware.update_state(last_auto_update_attempt_at=attempted_at)
+            self.log_event(
+                "WARNING",
+                "antimalware",
+                "Falha ao atualizar definições ClamAV",
+                details=str(exc)[:500],
+                source="freshclam",
+            )
+            return {"ok": False, "stderr": str(exc)}
+        if res.get("skipped"):
+            return res
+        return self._finish_signature_update(res)
+
+    def _system_freshclam_active(self) -> bool:
+        """Com o serviço do próprio ClamAV ligado, ele já cuida da base e bloqueia um segundo freshclam."""
+        res = self.runner.run(["systemctl", "is-active", "clamav-freshclam.service"], timeout=5.0)
+        return res.stdout.strip() == "active"
 
     def log_event(
         self,
