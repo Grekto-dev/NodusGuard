@@ -118,7 +118,7 @@ class AppLogStore:
         self._reject_symlink(tmp)
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         try:
-            os.write(fd, payload.encode("utf-8"))
+            os.write(fd, payload.encode("utf-8", "replace"))
         finally:
             os.close(fd)
         os.replace(tmp, self.path)

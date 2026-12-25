@@ -50,6 +50,12 @@ def _write_control(
     (debian_dir / "control").write_text(content, encoding="utf-8")
 
 
+# Sem isto, remover o pacote deixaria o DNS do sistema apontado para um filtro inexistente
+_DISABLE_DNS_FILTER = (
+    "  systemctl disable --now mintsec-dnsfilter.service mintsec-dnsfilter-update.timer >/dev/null 2>&1 || true\n"
+)
+
+
 def _write_maintainer_scripts(pkg_dir: Path, *, is_core: bool = False, unit_name: str | None = None) -> None:
     """Cria scripts Debian postinst, prerm e postrm seguros para chroot e systemd."""
     debian_dir = pkg_dir / "DEBIAN"
@@ -63,6 +69,13 @@ def _write_maintainer_scripts(pkg_dir: Path, *, is_core: bool = False, unit_name
             "    systemctl stop \"$u.service\" >/dev/null 2>&1 || true\n"
             "  done\n"
             "  systemctl reload dbus.service >/dev/null 2>&1 || true\n"
+            # Até a 0.3.0 este arquivo mudava o NetworkManager sem filtrar nada
+            "  legacy=/etc/NetworkManager/conf.d/99-mintsec-dns.conf\n"
+            "  if [ -f \"$legacy\" ]; then\n"
+            "    rm -f \"$legacy\"\n"
+            "    systemctl reload NetworkManager.service >/dev/null 2>&1 || true\n"
+            "  fi\n"
+            "  systemctl try-restart mintsec-dnsfilter.service >/dev/null 2>&1 || true\n"
             "fi\n"
             "if command -v gtk-update-icon-cache >/dev/null 2>&1; then\n"
             "  gtk-update-icon-cache -f -t /usr/share/icons/hicolor >/dev/null 2>&1 || true\n"
@@ -75,11 +88,13 @@ def _write_maintainer_scripts(pkg_dir: Path, *, is_core: bool = False, unit_name
             "  for u in mintsec-antimalware mintsec-firewall mintsec-recovery mintsec-network mintsec-browsing mintsec-isolation mintsec-rescue mintsec-containment; do\n"
             "    systemctl stop \"$u.service\" >/dev/null 2>&1 || true\n"
             "  done\n"
+            f"{_DISABLE_DNS_FILTER}"
             "fi\n"
             "exit 0\n"
         )
         postrm = (
             "#!/bin/sh\nset -e\n"
+            "if [ \"$1\" = purge ]; then rm -rf /var/lib/nodusguard-dns; fi\n"
             "if [ -d /run/systemd/system ]; then\n"
             "  systemctl daemon-reload >/dev/null 2>&1 || true\n"
             "fi\n"
@@ -94,6 +109,8 @@ def _write_maintainer_scripts(pkg_dir: Path, *, is_core: bool = False, unit_name
             if unit_name
             else ""
         )
+        if unit_name == "mintsec-browsing.service":
+            stop_cmd += _DISABLE_DNS_FILTER
         postinst = (
             "#!/bin/sh\nset -e\n"
             "if [ -d /run/systemd/system ]; then\n"
@@ -164,6 +181,17 @@ def build_all() -> list[Path]:
         )
         daemon_shim.chmod(0o755)
 
+        dns_shim = usr_bin / "mint-security-dns"
+        dns_shim.write_text(
+            "#!/usr/bin/python3\nimport sys\nfrom mintsec.dns_filter import main\nsys.exit(main())\n",
+            encoding="utf-8",
+        )
+        dns_shim.chmod(0o755)
+        # Existe antes do serviço para que ReadWritePaths da unidade do módulo encontre a pasta
+        dns_state = core_dir / "var/lib/nodusguard-dns"
+        dns_state.mkdir(parents=True, exist_ok=True)
+        dns_state.chmod(0o755)
+
         agent_bin = ROOT / "agent/target/release/mint-security-agent"
         if agent_bin.is_file():
             dst_agent = usr_bin / "mint-security-agent"
@@ -191,6 +219,10 @@ def build_all() -> list[Path]:
             if unit.name == "mintsec-session-agent.service":
                 continue
             shutil.copy2(unit, sys_units)
+
+        udev_rules = core_dir / "usr/lib/udev/rules.d"
+        udev_rules.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / "systemd/85-nodusguard-dns.rules", udev_rules)
 
         usr_units = core_dir / "usr/lib/systemd/user"
         usr_units.mkdir(parents=True, exist_ok=True)
@@ -287,7 +319,7 @@ def build_all() -> list[Path]:
             ),
             (
                 "mint-security-suite-backup",
-                "mint-security-suite-core, timeshift, restic",
+                "mint-security-suite-core, timeshift, restic, gir1.2-secret-1",
                 "btrfs-progs",
                 "NodusGuard File Backups & Recovery module",
                 "Integrates Timeshift system snapshots, encrypted restic backups, and incident recovery.",
@@ -301,10 +333,10 @@ def build_all() -> list[Path]:
             ),
             (
                 "mint-security-suite-browsing",
-                "mint-security-suite-core, dnsmasq-base",
-                "dnscrypt-proxy",
+                "mint-security-suite-core, dnsmasq-base, systemd-resolved, iproute2",
+                "",
                 "NodusGuard Safe Browsing module",
-                "Local DNS filtering against phishing, malware, and cryptomining while preserving VPN split domains.",
+                "System-wide DNS filtering against phishing, malware, and cryptomining while preserving VPN split domains.",
             ),
             (
                 "mint-security-suite-isolation",

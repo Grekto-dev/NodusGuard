@@ -19,6 +19,7 @@ from mintsec.auth import AuthorizationError, CallerAuthorizer
 from mintsec.config import ConfigStore
 from mintsec.contracts import ModuleState, load_manifests
 from mintsec.dbus_client import SystemModuleClient
+from mintsec.dns_filter import FilterFiles
 from mintsec.firewall_trust import verify_root_owned_path_chain
 from mintsec.history import HistoryStore
 from mintsec.incident import IncidentManager
@@ -192,12 +193,14 @@ class SecurityAuditTests(unittest.TestCase):
 
         sample = self.root / "doc.txt"
         sample.write_bytes(b"limpo")
+        listed: list[str] = []
+        original = am._run_file_list
+        am._run_file_list = lambda argv, paths, kw: listed.extend(paths) or original(argv, paths, kw)
         am.run_scan(scope="custom", paths=["--infected", str(sample)])
         clam_calls = [c for c in self.runner.calls if c and c[0].endswith("clamscan")]
         self.assertTrue(clam_calls)
-        argv = clam_calls[-1]
-        self.assertIn("--", argv)
-        self.assertLess(argv.index("--"), argv.index("--infected"))
+        self.assertNotIn("--infected", clam_calls[-1], "nome de arquivo nunca vira opção")
+        self.assertIn("--infected", listed)
 
         link_target = self.root / "symlink_sample.txt"
         link_target.symlink_to(sample)
@@ -233,12 +236,12 @@ class SecurityAuditTests(unittest.TestCase):
             history_store=HistoryStore(self.root / "history.db"),
             package_inspector=PackageInspector(self.runner),
             runner=self.runner,
-            data_dir=self.root / "data",
+            filter_files=FilterFiles(self.root / "dns"),
         )
-        with self.assertRaises(ValueError):
-            browsing.add_local_exception("evil.com\naddress=/google.com/127.0.0.1")
-        with self.assertRaises(ValueError):
-            browsing.authorize_external_resolver("example.com", "1.1.1.1\nserver=8.8.8.8")
+        for bad_domain in ("evil.com\naddress=/google.com/127.0.0.1", "x.com/1.2.3.4", "a b.com", "", "com", "-a.com"):
+            with self.assertRaises(ValueError):
+                browsing.add_local_exception(bad_domain)
+        self.assertFalse((self.root / "dns").exists())
 
         rec_auth = _RecordingAuthorizer()
         fw = FirewallService(
@@ -275,9 +278,9 @@ class SecurityAuditTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             rec.configure(repo_path="-oProxyCommand=evil")
         rec.configure(repo_path=str(self.root / "repo"))
-        rec.backup_now(password="segredo")
-        restic_bk = [c for c in self.runner.calls if c and c[0].endswith("restic") and "backup" in c]
-        self.assertIn("--", restic_bk[-1])
+        for bad_source in ("relativa", "/home/a/../../etc", "/tmp/a\nb"):
+            with self.assertRaises(ValueError):
+                rec.configure(include_paths=[bad_source])
         with self.assertRaises(ValueError):
             rec.restore_files(snapshot_id="../../evil", paths=["/tmp/a"], destination_dir=self.root / "out", password="s")
         with self.assertRaises(ValueError):

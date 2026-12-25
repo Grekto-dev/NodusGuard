@@ -50,6 +50,8 @@ class SuiteConfig:
     auto_quick_scan_enabled: bool = True
     auto_quick_scan_interval: str = "daily"
     auto_db_update_enabled: bool = True
+    download_protection_enabled: bool = True
+    app_update_check_enabled: bool = True
     do_not_disturb: bool = False
     game_mode: bool = False
     protection_paused: bool = False
@@ -149,6 +151,8 @@ class SuiteConfig:
             auto_quick_scan_enabled=bool(data.get("auto_quick_scan_enabled", True)),
             auto_quick_scan_interval=str(data.get("auto_quick_scan_interval", "daily")),
             auto_db_update_enabled=bool(data.get("auto_db_update_enabled", True)),
+            download_protection_enabled=bool(data.get("download_protection_enabled", True)),
+            app_update_check_enabled=bool(data.get("app_update_check_enabled", True)),
             do_not_disturb=bool(data.get("do_not_disturb", False)),
             game_mode=bool(data.get("game_mode", False)),
             protection_paused=bool(data.get("protection_paused", False)),

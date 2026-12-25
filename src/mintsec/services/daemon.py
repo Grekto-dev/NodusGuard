@@ -23,10 +23,19 @@ ENABLE_OPTION_ALLOWLIST: dict[str, frozenset[str]] = {
     "antimalware": frozenset({"monitored_folders", "exclusions", "realtime_opt_in", "limits"}),
     "firewall": frozenset({"apply_essential_rules"}),
     "recovery": frozenset(
-        {"repo_path", "repo_type", "separate_maintenance_credential", "include_paths", "schedule_days"}
+        {
+            "repo_path",
+            "repo_type",
+            "include_paths",
+            "schedule_days",
+            "limit_gb",
+            "retention",
+            "skip_rebuildable",
+            "max_file_mb",
+        }
     ),
     "network": frozenset({"network_id", "is_home"}),
-    "browsing": frozenset({"engine", "upstream_resolvers", "vpn_private_domains"}),
+    "browsing": frozenset(),
     "isolation": frozenset(),
     "rescue": frozenset(),
 }
@@ -394,6 +403,23 @@ class ModuleDBusService:
                 except Exception as exc:
                     _raise_dbus_error(exc)
 
+            @dbus.service.method(
+                manifest.dbus_bus_name,
+                in_signature="sb",
+                out_signature="s",
+                sender_keyword="sender",
+            )
+            def SetDomainAllowed(inner_self, domain: str, allowed: bool, sender: str | None = None) -> str:
+                inner_self._touch()
+                try:
+                    if module_id != "browsing":
+                        raise ValueError("SetDomainAllowed só é suportado pelo módulo browsing.")
+                    _authorize_dbus_call(authorizer, bus_obj, "org.mintsecurity.module.toggle", sender)
+                    change = service.add_local_exception if allowed else service.remove_local_exception
+                    return json.dumps(change(str(domain)).to_dict(), ensure_ascii=False)
+                except Exception as exc:
+                    _raise_dbus_error(exc)
+
         self._exported = _Exported()
         self._reset_idle_timer()
 
@@ -449,7 +475,7 @@ def main(argv: list[str] | None = None) -> int:
             paths=sched.get("paths") or None,
             initiated_by="schedule",
         )
-        print(json.dumps(result.to_dict(), ensure_ascii=False))
+        print(json.dumps(result.to_dict()))
         return 0
     if not args.module:
         parser.error("Informe --module, --run-schedule ou --history-only")

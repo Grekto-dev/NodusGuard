@@ -16,12 +16,14 @@ from mintsec.auth import CallerAuthorizer
 from mintsec.config import ConfigStore
 from mintsec.contracts import ModuleState, load_manifests
 from mintsec.dbus_client import SystemModuleClient
+from mintsec.dns_filter import FilterFiles
 from mintsec.firewall_apps import (
     detect_app_presets,
     detect_listening_apps,
     detect_local_lan_cidr,
     list_ufw_app_profiles,
 )
+from mintsec.formatting import now_iso
 from mintsec.history import HistoryStore
 from mintsec.incident import IncidentManager
 from mintsec.pending import PendingStore
@@ -62,6 +64,7 @@ class _RichFirewallRunner:
         }
         self.db_dir = db_dir
         self.active = False
+        self.dns_filter_on = False
         self.commands: list[list[str]] = []
         self.live_rules: list[tuple[str, str, str]] = [("22/tcp", "ALLOW IN", "Anywhere")]
         self.ss_output = (
@@ -101,6 +104,13 @@ class _RichFirewallRunner:
             return CommandResult(tuple(cmd), 0, self.ip_output, "")
         if name == "ss":
             return CommandResult(tuple(cmd), 0, self.ss_output, "")
+        if name == "systemctl":
+            if "mintsec-dnsfilter.service" in cmd:
+                self.dns_filter_on = "restart" in cmd or ("enable" in cmd and self.dns_filter_on)
+            return CommandResult(tuple(cmd), 0, "", "")
+        if name == "getent":
+            answer = "127.0.0.77 STREAM filtro\n" if self.dns_filter_on else ""
+            return CommandResult(tuple(cmd), 0 if answer else 2, answer, "")
         if name == "freshclam":
             if self.db_dir is not None:
                 self.db_dir.mkdir(parents=True, exist_ok=True)
@@ -197,6 +207,13 @@ class FirewallAppsAndAutoRecsTests(unittest.TestCase):
             clamav_db_dir=self.root / "clamdb",
         )
         ctrl.firewall.ufw_conf_path = ufw_conf
+        dns_dir = self.root / "dns"
+        dns_dir.mkdir(exist_ok=True)
+        (dns_dir / "status.json").write_text(
+            json.dumps({"domains": 3, "updated_at": now_iso()}), encoding="utf-8"
+        )
+        ctrl.browsing.files = FilterFiles(dns_dir)
+        ctrl.browsing.legacy_dropin = self.root / "antigo.conf"
         ctrl._extra_fw_app_dirs = (app_dir,)
         ctrl._fw_profiles_dir = prof_dir
         return ctrl, r
@@ -422,6 +439,9 @@ from gi.repository import GLib, Gtk
 Gtk.init([])
 
 from mintsec.auth import CallerAuthorizer
+import json
+from mintsec.dns_filter import FilterFiles
+from mintsec.formatting import now_iso
 from mintsec.config import ConfigStore
 from mintsec.contracts import ModuleState
 from mintsec.history import HistoryStore
@@ -434,6 +454,7 @@ from mintsec_ui.window import SuiteWindow
 class _UiFwRunner:
     def __init__(self):
         self.active = False
+        self.dns_filter_on = False
         self.live_rules = []
     def which(self, b):
         if b in ("ufw", "ip", "ss", "kdeconnectd", "clamscan", "freshclam", "dnsmasq"):
@@ -450,6 +471,10 @@ class _UiFwRunner:
             return CommandResult(tuple(cmd), 0, "2: enp4s0 inet 192.168.1.50/24 scope global enp4s0\\n", "")
         if name == "ss":
             return CommandResult(tuple(cmd), 0, 'udp UNCONN 0 0 *:1716 0.0.0.0:* users:(("kdeconnectd",pid=2151,fd=18))\\n', "")
+        if name == "systemctl":
+            self.dns_filter_on = self.dns_filter_on or "restart" in cmd
+        if name == "getent":
+            return CommandResult(tuple(cmd), 0, "127.0.0.77 STREAM x\\n" if self.dns_filter_on else "", "")
         if name == "freshclam":
             return CommandResult(tuple(cmd), 0, "OK\\n", "")
         if name == "clamscan":
@@ -511,6 +536,9 @@ with tempfile.TemporaryDirectory() as tmp:
     ufw_conf = base / "ufw.conf"
     ufw_conf.write_text("ENABLED=no\\n", encoding="utf-8")
     ctrl.firewall.ufw_conf_path = ufw_conf
+    ctrl.browsing.files = FilterFiles(base)
+    ctrl.browsing.legacy_dropin = base / "antigo.conf"
+    (base / "status.json").write_text(json.dumps({"domains": 3, "updated_at": now_iso()}), encoding="utf-8")
     app_dir = base / "apps"
     app_dir.mkdir()
     (app_dir / "audiorelay.desktop").write_text("[Desktop Entry]\\n", encoding="utf-8")

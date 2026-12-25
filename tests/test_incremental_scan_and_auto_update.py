@@ -64,7 +64,9 @@ class _ClamRunner:
             paths = [os.fsdecode(p) for p in Path(listing).read_bytes().split(b"\n") if p]
         else:
             paths = list(argv[argv.index("--") + 1 :])
-        self.scanned.append(paths)
+        # Nomes hostis chegam como links de nome simples; as asserções tratam do arquivo real
+        real = {p: os.readlink(p) if os.path.islink(p) else p for p in paths}
+        self.scanned.append(list(real.values()))
         if self.fail_code is not None:
             return CommandResult(tuple(argv), self.fail_code, "", self.stderr)
 
@@ -73,12 +75,12 @@ class _ClamRunner:
             if cancel_event is not None and cancel_event.is_set():
                 return CommandResult(tuple(argv), -15, "", "", cancelled=True)
             if self.on_file is not None:
-                self.on_file(path)
+                self.on_file(real[path])
             if not os.path.lexists(path):
                 code = 2
                 on_line(f"WARNING: {path}: Can't access file")
                 continue
-            verdict = self.verdicts.get(path, self.verdicts.get(Path(path).name, "OK"))
+            verdict = self.verdicts.get(real[path], self.verdicts.get(Path(real[path]).name, "OK"))
             if verdict is None:
                 continue
             if verdict.endswith("FOUND"):
@@ -168,7 +170,7 @@ class IncrementalScanTests(_Base):
         for scope, paths in (("full", None), ("custom", [str(self.docs)])):
             res = self.svc.run_scan(scope=scope, paths=paths)
             self.assertEqual(res.items_unchanged, 0)
-        self.assertEqual(self.runner.scanned[-2:], [[str(self.root / "home")], [str(self.docs)]])
+        self.assertEqual(self.runner.scanned[-2:], [[str(self.docs / "a.txt")]] * 2)
 
     def test_new_signatures_recheck_recent_files_now_and_old_files_in_rotation(self) -> None:
         names = [f"f{i}.txt" for i in range(40)]
@@ -290,7 +292,7 @@ class IncrementalScanTests(_Base):
             with self.assertRaises(KeyboardInterrupt):
                 self.svc.run_scan(scope="quick")
             self.runner.on_file = None
-            self.assertEqual(self.svc.run_scan(scope="quick").items_scanned, 2)
+            self.assertEqual(self.svc.run_scan(scope="quick").items_scanned, 3)
 
     def test_locked_cache_is_kept(self) -> None:
         self._files("a.txt")
@@ -313,14 +315,69 @@ class IncrementalScanTests(_Base):
         self.runner.verdicts = {str(self.docs / "alvo.txt"): None}
         first = self.svc.run_scan(scope="quick")
         self.assertTrue(first.incomplete)
-        self.assertEqual([i["path"] for i in first.unverified_items if i["path"] != "…"], [str(self.docs / "alvo.txt")])
-        self.assertEqual(len(self.runner.scanned), 2, "nomes com quebra de linha são lidos à parte")
+        self.assertEqual([i["path"] for i in first.unverified_items], [str(self.docs / "alvo.txt")])
+        self.assertEqual(first.items_scanned, 3)
         self.runner.verdicts = {}
         self.svc.run_scan(scope="quick")
-        listed = {Path(p).name for p in self.runner.scanned[2]}
-        self.assertIn("alvo.txt", listed)
-        # Dois nomes que ficam iguais na saída são ambíguos: nenhum entra no cache
-        self.assertEqual(len([n for n in listed if n.startswith("ruim")]), 2)
+        self.assertEqual(self.runner.scanned[1], [str(self.docs / "alvo.txt")])
+
+    def test_threat_with_undecodable_name_keeps_the_real_path(self) -> None:
+        raw = os.fsdecode(os.fsencode(self.docs) + b"/conta\xe9\n.exe")
+        Path(raw).write_text("x", encoding="utf-8")
+        self.runner.verdicts = {raw: "Eicar FOUND"}
+        for scope, paths in (("quick", None), ("custom", [str(self.docs)]), ("download", [raw])):
+            res = self.svc.run_scan(scope=scope, paths=paths)
+            self.assertEqual([d.path for d in res.detections], [raw], scope)
+        # Sobrevive à gravação em JSON e ao histórico, e o texto exibido é seguro
+        pending = PendingStore(self.root / "pending.json").list_open()[0]
+        self.assertEqual(pending.affected_paths, [raw])
+        self.assertEqual(pending.app_name, "conta\ufffd\ufffd.exe")
+        item = self.svc.quarantine_file(raw, detection_name="Eicar", confirmed=True, pending_id=pending.pending_id)
+        self.assertFalse(os.path.lexists(raw))
+        self.assertEqual(self.ctrl.pending_store.count_open(), 0)
+        self.svc.restore_quarantined(item.item_id)
+        self.assertTrue(os.path.lexists(raw))
+
+    def test_unreadable_folder_and_deep_folders_in_every_scope(self) -> None:
+        deep = self.docs.joinpath(*["d"] * 30)
+        deep.mkdir(parents=True)
+        (deep / "fundo.txt").write_text("x", encoding="utf-8")
+        closed = self.docs / "fechada"
+        closed.mkdir()
+        closed.chmod(0)
+        self.addCleanup(closed.chmod, 0o700)
+        for scope, paths in (("quick", None), ("custom", [str(self.docs)])):
+            res = self.svc.run_scan(scope=scope, paths=paths)
+            self.assertEqual(self.runner.last_names(), {"fundo.txt"}, scope)
+            self.assertEqual([i["path"] for i in res.inaccessible_items], [str(closed)], scope)
+
+    def test_files_above_the_engine_limit_are_never_reported_clean(self) -> None:
+        self._files("a.txt")
+        with (self.docs / "enorme.iso").open("wb") as handle:
+            handle.truncate(2001 * 1024**2)
+        for _ in range(2):
+            res = self.svc.run_scan(scope="quick")
+            self.assertTrue(res.incomplete)
+            self.assertEqual([Path(i["path"]).name for i in res.limit_hits], ["enorme.iso"])
+        self.assertEqual(self.runner.last_names(), {"enorme.iso"}, "não entra no cache")
+
+    def test_exclusions_do_not_reach_neighbours(self) -> None:
+        for name in ("ab", "abc"):
+            (self.docs / name).mkdir()
+            (self.docs / name / f"{name}.txt").write_text("x", encoding="utf-8")
+        self.svc.configure(exclusions=[str(self.docs / "ab")])
+        for scope, paths in (("quick", None), ("custom", [str(self.docs)])):
+            self.svc.run_scan(scope=scope, paths=paths)
+            self.assertEqual(self.runner.last_names(), {"abc.txt"}, scope)
+
+    def test_limits_saved_by_older_versions_are_raised(self) -> None:
+        self._files("a.txt")
+        self.svc.update_state(limits={"max_filesize": "100M", "max_scansize": "512M", "max_recursion": "16"})
+        calls: list[list[str]] = []
+        original = self.runner.run
+        self.runner.run = lambda argv, **kw: calls.append(argv) or original(argv, **kw)
+        self.svc.run_scan(scope="custom", paths=[str(self.docs)])
+        self.assertTrue(any("--max-filesize=2000M" in argv for argv in calls))
 
     def test_cancelled_scan_keeps_partial_progress_and_file_list_is_removed(self) -> None:
         self._files(*[f"f{i}.txt" for i in range(10)])

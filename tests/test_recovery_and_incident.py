@@ -101,31 +101,6 @@ class RecoveryAndIncidentTests(unittest.TestCase):
             data_dir=self.root / "data",
         )
 
-    def test_backup_and_restore_test_tracked_separately(self) -> None:
-        runner = FakeRecoveryRunner()
-        svc = self._make_service(runner)
-        svc.configure(
-            repo_path=str(self.root / "repo"),
-            repo_type="removable_offline",
-            separate_maintenance_credential=True,
-            include_paths=[str(self.root / "docs")],
-        )
-        svc.enable()
-
-        bk = svc.backup_now(password="segredo")
-        self.assertTrue(bk["ok"])
-        st1 = svc.query_status()
-        cfg1 = st1.details["restic"]["config"]
-        self.assertIsNotNone(cfg1["last_backup_at"])
-        self.assertIsNone(cfg1["last_restore_test_at"])
-
-        tst = svc.test_restore(password="segredo")
-        self.assertTrue(tst["ok"])
-        st2 = svc.query_status()
-        cfg2 = st2.details["restic"]["config"]
-        self.assertIsNotNone(cfg2["last_restore_test_at"])
-        self.assertIn("Aprovado", cfg2["last_restore_test_result"])
-
     def test_incident_folder_outside_home_and_overwrite_protections(self) -> None:
         home_sub = Path.home() / "pasta_proibida_incidente"
         with self.assertRaises(ValueError):

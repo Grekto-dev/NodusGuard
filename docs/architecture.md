@@ -18,6 +18,14 @@ NodusGuard is a modular, open-source security suite targeting Linux Mint 22.x (U
 6. **Rust Session Agent (`agent/`)**:
    - `org.kde.StatusNotifierItem` tray integration, grouped D-Bus desktop notifications, and on-demand GTK confirmation dialogs (`mint-security-dialog`).
 
+## Safe Browsing DNS Path
+
+`mintsec-dnsfilter.service` runs a small supervisor (`mint-security-dns run`) and, under it, a dedicated `dnsmasq` on `127.0.0.77`. After `dnsmasq` answers a canary name, the supervisor creates a dummy link (`nodus0`) and tells `systemd-resolved` to route default lookups (`~.`) to it. No network configuration file is changed. The supervisor follows network changes: it keeps the upstream servers current and removes the link while another link or the global settings also claim `~.`, because `systemd-resolved` would query both at once and leak lookups. It also withdraws when DNS over TLS is in use or `/etc/resolv.conf` bypasses `systemd-resolved`. Any exit removes the link (`ExecStopPost` covers a killed supervisor), returning DNS to normal. Links with their own routing domains, such as Tailscale, keep answering for those domains. A udev rule keeps NetworkManager away from `nodus0`. The panel shows the filter as active only if the canary resolves through the system resolver and no such conflict exists. Lists and exceptions are applied with a reload; lists are refreshed every 12 hours by `mintsec-dnsfilter-update.timer`.
+
+## Backup Space Control
+
+`mintsec/restic_repo.py` measures the compressed size with `restic backup --dry-run` before writing. If the backup does not fit the user's limit (or free space minus a reserve), older NodusGuard copies from the same computer are deleted when that should make room; the latest copy and the last complete one are never deleted. Because `restic` cannot predict how much data a new backup shares with a copy about to be deleted, the estimate is repeated after each deletion. Growth is watched during the backup, and data from an interrupted run is pruned. Local repositories do not use restic's cache, so nothing is stored outside the destination.
+
 ## Core Commands
 
 ```bash

@@ -19,6 +19,9 @@ NodusGuard enforces several structural safeguards:
 - **Minimal Privilege Boundaries**: File scanning (`clamscan`), the GTK 3 desktop panel, and the Rust session agent run unprivileged. Native C11 helpers are compiled with `-fstack-protector-strong`, `-D_FORTIFY_SOURCE=2`, `-fPIE`, and `-Wl,-z,relro,-z,now`.
 - **Password-Free Signature Updates Only**: The single Polkit action that needs no password beyond read-only status queries is `org.mintsecurity.antimalware.auto-update-db`. It is limited to the active local session, accepts no parameters, runs only the system's configured `freshclam`, and is rate-limited by the root service.
 - **Conservative Scan Cache**: Quick scans skip a file only when inode, size, `mtime`, and `ctime` match a previous explicit clean result. The cache belongs to the user account, so code already running as that user could tamper with it; full, system, and custom scans never consult it.
+- **DNS Filter Fails Open**: The Safe Browsing filter listens only on a loopback address. Block lists are accepted only as strictly validated domain names, never as configuration, and lists that shrink abruptly are rejected. If the filter stops, its virtual link is removed and system DNS returns to normal. While a VPN handles all DNS, the filter withdraws within about a second; lookups made in that instant may still reach the local network. It is a safety net, not a guarantee: browsers using their own encrypted DNS bypass it, and NodusGuard warns when it detects that.
+- **Backup Passwords Stay in the Keyring**: The backup password is kept only in the desktop keyring, and only if automatic backups are turned on. It is passed to `restic` through the environment, never on the command line, and passwords in destination addresses are masked in history and messages. A lost password cannot be recovered.
+- **Outbound Connections**: NodusGuard contacts the ClamAV mirrors for definitions, GitHub once a day to look for a new version (can be turned off), and GitHub twice a day for block lists while Safe Browsing is on. No usage data is sent.
 - **Safe Recovery & Deactivation**: Disabling any module preserves existing user backups, quarantine archives, and firewall rules created outside NodusGuard.
 - **Resilient Input Validation**: Symlink traversal checks, path-chain root-ownership verification, strict package-name/domain regex validation, and hardware identity (`Serial`/`WWN`/capacity) re-checks before block writes.
 - **No Unattended Containment Without Explicit Consent**: Automatic process containment remains disabled unless explicitly selected by the user and requires canary modification, corroborating activity, and proven exclusive `cgroup v2` isolation.
@@ -27,5 +30,5 @@ NodusGuard enforces several structural safeguards:
 
 | Version | Supported |
 |---|---|
-| `0.3.x` | Yes |
-| `< 0.3.0` | End-of-life (upgrade to the latest release) |
+| `0.4.x` | Yes |
+| `< 0.4.0` | End-of-life (upgrade to the latest release) |

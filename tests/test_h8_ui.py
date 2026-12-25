@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 import os
 import subprocess
 import tempfile
@@ -93,11 +94,8 @@ class H8UiTests(unittest.TestCase):
     @classmethod
     def tearDownClass(cls) -> None:
         if cls.xephyr_proc is not None:
-            cls.xephyr_proc.terminate()
-            try:
-                cls.xephyr_proc.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                cls.xephyr_proc.kill()
+            # Sem a tela, o GDK encerraria este processo no próximo ciclo de eventos de outro teste
+            atexit.register(cls.xephyr_proc.kill)
         if cls.orig_display is not None:
             os.environ["DISPLAY"] = cls.orig_display
         if cls.orig_tray is None:

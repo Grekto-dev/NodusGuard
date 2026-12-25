@@ -862,25 +862,22 @@ class ModuleDetailPage(Gtk.Box):
     def _build_browsing_section(self, st: Any) -> None:
         card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         card.get_style_context().add_class("mintsec-card")
-        engine = st.details.get("engine", "dnsmasq")
-        vpn_doms = st.details.get("vpn_private_domains", [])
-        doh = st.details.get("doh_warnings", [])
+        details = st.details
+        vpn_doms = [d for d in details.get("vpn_private_domains", []) if not d.endswith(".arpa")]
+        controller = self.app_window.controller
 
-        card.pack_start(
-            Gtk.Label(
-                label=tr(
-                    "detail.brow_summary",
-                    engine=engine,
-                    exc_count=len(st.details.get("local_exceptions", [])),
-                    vpn=", ".join(vpn_doms) if vpn_doms else tr("detail.brow_vpn_none"),
-                ),
-                xalign=0.0,
+        summary = Gtk.Label(
+            label=tr(
+                "detail.brow_summary",
+                count=details.get("domains", 0),
+                updated=format_ui_datetime(details["updated_at"]) if details.get("updated_at") else "—",
+                vpn=", ".join(vpn_doms) if vpn_doms else tr("detail.brow_vpn_none"),
             ),
-            False,
-            False,
-            0,
+            xalign=0.0,
         )
-        for w in doh:
+        summary.set_line_wrap(True)
+        card.pack_start(summary, False, False, 0)
+        for w in details.get("doh_warnings", []):
             w_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
             w_box.get_style_context().add_class("mintsec-callout")
             w_box.get_style_context().add_class("mintsec-callout-warn")
@@ -906,24 +903,41 @@ class ModuleDetailPage(Gtk.Box):
         feedback.get_style_context().add_class("mintsec-muted")
 
         def _on_reason(_b: Gtk.Button) -> None:
-            info = self.app_window.controller.browsing.lookup_block_origin(dom_entry.get_text())
-            feedback.set_text(f"{info['domain']}: {localize_text(info['origin'])}")
-
-        def _on_exc(_b: Gtk.Button) -> None:
             try:
-                self.app_window.controller.browsing.add_local_exception(dom_entry.get_text())
-                self.app_window.controller.invalidate_cache("browsing")
-                self.app_window.refresh_all(force=True)
-            except Exception as exc:
-                feedback.set_text(str(exc))
+                info = controller.browsing.lookup_block_origin(dom_entry.get_text())
+            except ValueError as exc:
+                feedback.set_text(localize_text(str(exc)))
+                return
+            rule = f" ({info['rule']})" if info["rule"] and info["rule"] != info["domain"] else ""
+            feedback.set_text(f"{info['domain']}: {localize_text(info['origin'])}{rule}")
+
+        def _change(domain: str, allowed: bool, button: Gtk.Button) -> None:
+            run_ui_task(
+                self.app_window,
+                lambda: controller.set_domain_allowed(domain, allowed),
+                on_success=lambda _res: self.app_window.refresh_all(force=True),
+                on_error=lambda exc: feedback.set_text(localize_text(format_error_message(exc))),
+                busy_widget=button,
+                category="browsing",
+            )
 
         reason_btn.connect("clicked", _on_reason)
-        exc_btn.connect("clicked", _on_exc)
+        exc_btn.connect("clicked", lambda b: _change(dom_entry.get_text(), True, b))
         row.pack_start(dom_entry, True, True, 0)
         row.pack_start(reason_btn, False, False, 0)
         row.pack_start(exc_btn, False, False, 0)
         card.pack_start(row, False, False, 0)
         card.pack_start(feedback, False, False, 0)
+
+        for domain in details.get("local_exceptions", []):
+            exc_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            exc_row.pack_start(Gtk.Label(label=tr("detail.brow_allowed", domain=domain), xalign=0.0), True, True, 0)
+            block_btn = Gtk.Button(label=tr("detail.brow_block_again"))
+            block_btn.get_style_context().add_class("mintsec-ghost-btn")
+            set_accessible(block_btn, f"{tr('detail.brow_block_again')}: {domain}", tr("detail.brow_block_again_desc"))
+            block_btn.connect("clicked", lambda b, d=domain: _change(d, False, b))
+            exc_row.pack_start(block_btn, False, False, 0)
+            card.pack_start(exc_row, False, False, 0)
         self.body_box.pack_start(card, False, False, 0)
 
     def _build_isolation_section(self, st: Any) -> None:

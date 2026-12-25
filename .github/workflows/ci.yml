@@ -27,7 +27,7 @@ jobs:
             gir1.2-gtk-3.0 gir1.2-atk-1.0 gir1.2-gdkpixbuf-2.0 \
             xserver-xephyr xvfb dbus-x11 at-spi2-core \
             adwaita-icon-theme gnome-themes-extra fonts-dejavu-core \
-            ufw bubblewrap
+            ufw bubblewrap restic dnsmasq-base gir1.2-secret-1
 
       - name: Allow unprivileged user namespaces for bubblewrap smoke test
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true

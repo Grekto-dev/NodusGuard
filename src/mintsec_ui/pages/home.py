@@ -306,6 +306,8 @@ class HomePage(Gtk.Box):
         if rid.startswith("allow_fw_app:"):
             app_label = str(rec.get("app_name") or rid.split(":", 1)[1])
             return tr("home.rec_fw_app_title", app=app_label), tr("home.rec_fw_app_desc", app=app_label), tr("home.rec_action_allow_app"), "accent"
+        if rid.startswith("app_update:"):
+            return tr("notify.update_title", version=rec["version"]), tr("notify.update_body"), tr("notify.update_open"), "accent"
         if rid == "enable_auto_scan":
             return tr("home.rec_auto_scan_title"), tr("home.rec_auto_scan_desc"), tr("home.rec_action_enable_auto"), "accent"
         if rid == "run_quick_scan":
@@ -905,6 +907,8 @@ class HomePage(Gtk.Box):
                 {"rec_id": action, "action": action, "target": target, "auto_apply": True},
                 self.primary_cta_btn,
             )
+        elif action == "open_releases":
+            self.app_window.open_releases_page()
         elif action == "open_recovery":
             self.app_window.navigate_to("recovery", tab="files")
         elif action == "open_protections":

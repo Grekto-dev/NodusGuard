@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import re
 import shutil
 import tempfile
-from dataclasses import asdict, dataclass
+import threading
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from mintsec.contracts import (
     ModuleManifest,
@@ -20,12 +22,32 @@ from mintsec.contracts import (
     read_json_safe,
     xdg_dir,
 )
-from mintsec.formatting import now_iso, parse_timestamp
+from mintsec.formatting import format_bytes, now_iso, parse_timestamp
 from mintsec.incident import IncidentManager, PreservedItem
+from mintsec.restic_repo import (
+    RETENTION_POLICIES,
+    BackupCancelled,
+    BackupError,
+    DestinationUnavailable,
+    ResticRepository,
+    SourceSelection,
+    SpaceEstimate,
+    SpaceLimitReached,
+    WrongPassword,
+    is_remote,
+    literal_pattern,
+    public_name,
+    space_allowance,
+)
 from mintsec.runner import SubprocessRunner
+from mintsec.secret_store import SecretStore
 from mintsec.services.base import ModuleService
+from mintsec.user_dirs import user_dirs
 
 VALID_REPO_TYPES = {"local", "removable_offline", "append_only_remote"}
+DEFAULT_LIMIT_GB = 20
+_SAMPLE_FILES = 20
+_SAMPLE_FILE_BYTES = 5 * 1024**2
 _SNAPSHOT_ID_RE = re.compile(r"^[0-9a-fA-F]{6,64}$")
 
 
@@ -34,6 +56,28 @@ def _validate_repo_path(repo_path: str) -> str:
     if not clean or clean.startswith("-") or "\r" in clean or "\n" in clean or "\0" in clean:
         raise ValueError(f"Caminho de repositório restic inválido: {repo_path}")
     return clean
+
+
+def _validate_source_path(raw: Any) -> str:
+    path = str(raw)
+    if not path.startswith("/") or "\0" in path or "\n" in path or ".." in Path(path).parts:
+        raise ValueError(f"Pasta inválida para as cópias: {raw}")
+    return path
+
+
+def _mount_point(path: str) -> str:
+    current = os.path.realpath(path)
+    while not os.path.ismount(current):
+        current = os.path.dirname(current)
+    return current
+
+
+def _is_empty_dir(path: str) -> bool:
+    try:
+        with os.scandir(path) as entries:
+            return next(entries, None) is None
+    except NotADirectoryError:
+        return False
 
 
 def _validate_snapshot_id(snapshot_id: str) -> str:
@@ -66,6 +110,7 @@ class ResticSnapshot:
     created_at: str
     paths: list[str]
     hostname: str = ""
+    ours: bool = True  # feita pelo NodusGuard neste computador
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -101,31 +146,44 @@ class RecoveryService(ModuleService):
         self.state_path = self.data_dir / "recovery_state.json"
         self.timeshift_conf_path = timeshift_conf_path or Path("/etc/timeshift/timeshift.json")
         self.incident_manager = incident_manager or IncidentManager()
+        self.secrets = SecretStore()
+        self._state_lock = threading.RLock()
+        self._backup_lock = threading.Lock()
 
     def _load_state(self) -> dict[str, Any]:
-        return read_json_safe(
-            self.state_path,
-            default={
-                "enabled": False,
-                "repo_path": "",
-                "repo_type": "removable_offline",
-                "separate_maintenance_credential": False,
-                "include_paths": [],
-                "schedule_days": 7,
-                "last_backup_at": None,
-                "last_restore_test_at": None,
-                "last_restore_test_result": None,
-            },
-        )
+        defaults = {
+            "enabled": False,
+            "repo_path": "",
+            "repo_type": "removable_offline",
+            "initialized": False,
+            "include_paths": [],
+            "schedule_days": 7,
+            "limit_gb": DEFAULT_LIMIT_GB,  # 0 = sem limite além do espaço livre
+            "retention": "balanced",
+            "skip_rebuildable": True,
+            "max_file_mb": 0,
+            "password_saved": False,
+            "writing": False,  # verdadeiro só durante uma cópia; se sobrar, ela foi interrompida
+            "source_mounts": {},  # pasta -> ponto de montagem, na última cópia completa
+            "last_complete_id": None,
+            "last_backup_at": None,
+            "last_backup_stats": None,
+            "last_restore_test_at": None,
+            "last_restore_test_result": None,
+        }
+        saved = read_json_safe(self.state_path, default={})
+        # Estados gravados por versões anteriores não têm todas as opções
+        return {**defaults, **(saved if isinstance(saved, dict) else {})}
 
     def _save_state(self, data: dict[str, Any]) -> None:
         atomic_write_json(self.state_path, data, mode=0o600)
 
-    def _restic_env(self, password: str | None) -> dict[str, str]:
-        env = dict(os.environ)
-        if password is not None:
-            env["RESTIC_PASSWORD"] = password
-        return env
+    def _update_state(self, **changes: Any) -> dict[str, Any]:
+        """Altera só os campos indicados: uma cópia longa não pode desfazer ajustes feitos no meio."""
+        with self._state_lock:
+            state = {**self._load_state(), **changes}
+            self._save_state(state)
+            return state
 
     def _inspect_timeshift(self) -> dict[str, Any]:
         ts_info = self.package_inspector.inspect_package("timeshift", binaries=["timeshift"])
@@ -187,7 +245,8 @@ class RecoveryService(ModuleService):
             return True
         schedule_days = max(1, int(data.get("schedule_days", 7)))
         elapsed_days = (datetime.now().astimezone() - last_dt).total_seconds() / 86400.0
-        return elapsed_days > schedule_days
+        # Data no futuro: o relógio esteve errado e não pode suspender as cópias até lá
+        return elapsed_days > schedule_days or elapsed_days < -1
 
     def query_status(self) -> ModuleStatus:
         timeshift_data = self._inspect_timeshift()
@@ -241,6 +300,10 @@ class RecoveryService(ModuleService):
             mod_state = ModuleState.DEGRADADO
             mode_summary = "Configurar destino de cópia"
             evidence = "Nenhum destino configurado para as cópias pessoais."
+        elif not state_data.get("password_saved"):
+            mod_state = ModuleState.DEGRADADO
+            mode_summary = "Cópias automáticas sem senha guardada"
+            evidence = "Ligue as cópias automáticas em Recuperação para informar a senha."
         elif self.is_backup_overdue(state_data):
             mod_state = ModuleState.DEGRADADO
             mode_summary = "Cópia pessoal atrasada"
@@ -273,6 +336,7 @@ class RecoveryService(ModuleService):
 
     def configure(self, **options: Any) -> ModuleStatus:
         state_data = self._load_state()
+        before = dict(state_data)
         if "repo_path" in options:
             raw_repo = str(options["repo_path"]).strip()
             state_data["repo_path"] = _validate_repo_path(raw_repo) if raw_repo else ""
@@ -281,16 +345,36 @@ class RecoveryService(ModuleService):
             if rtype not in VALID_REPO_TYPES:
                 raise ValueError(f"Tipo de destino inválido: {rtype}")
             state_data["repo_type"] = rtype
-        if "separate_maintenance_credential" in options:
-            state_data["separate_maintenance_credential"] = bool(options["separate_maintenance_credential"])
         if "include_paths" in options:
-            state_data["include_paths"] = [str(p) for p in options["include_paths"]]
-        if "schedule_days" in options:
-            state_data["schedule_days"] = max(1, int(options["schedule_days"]))
-        self._save_state(state_data)
+            state_data["include_paths"] = [_validate_source_path(p) for p in options["include_paths"]]
+        for key, minimum in (("schedule_days", 1), ("limit_gb", 0), ("max_file_mb", 0)):
+            if key in options:
+                state_data[key] = max(minimum, int(options[key]))
+        if "skip_rebuildable" in options:
+            state_data["skip_rebuildable"] = bool(options["skip_rebuildable"])
+        if "retention" in options:
+            if options["retention"] not in RETENTION_POLICIES:
+                raise ValueError(f"Política de cópias inválida: {options['retention']}")
+            state_data["retention"] = options["retention"]
+        if state_data["repo_path"] != before["repo_path"]:
+            # Outro destino é outro repositório: nada do anterior vale para ele
+            if before.get("password_saved"):
+                self.secrets.forget(before["repo_path"])
+            state_data.update(
+                initialized=False,
+                writing=False,
+                source_mounts={},
+                last_complete_id=None,
+                password_saved=False,
+                last_backup_at=None,
+                last_backup_stats=None,
+                last_restore_test_at=None,
+                last_restore_test_result=None,
+            )
+        self._update_state(**{key: value for key, value in state_data.items() if before.get(key) != value})
         self.record_event(
             action="Política de cópias atualizada",
-            reason=f"Destino {state_data.get('repo_path') or 'não definido'} ({state_data.get('repo_type')}).",
+            reason=f"Destino {public_name(state_data['repo_path']) or 'não definido'} ({state_data.get('repo_type')}).",
             confirmation_state="confirmed",
             actor="user",
             reversible=True,
@@ -300,9 +384,7 @@ class RecoveryService(ModuleService):
     def enable(self, **options: Any) -> ModuleStatus:
         if options:
             self.configure(**options)
-        state_data = self._load_state()
-        state_data["enabled"] = True
-        self._save_state(state_data)
+        self._update_state(enabled=True)
         self._set_module_enabled_flag(True)
         self.record_event(
             action="Proteção de cópias habilitada",
@@ -314,12 +396,8 @@ class RecoveryService(ModuleService):
         return self.query_status()
 
     def disable(self, *, revert_suite_changes: bool = False) -> ModuleStatus:
-        state_data = self._load_state()
-        state_data["enabled"] = False
         # Preservar sempre as cópias existentes e histórico do repositório!
-        if revert_suite_changes:
-            state_data["schedule_days"] = 7
-        self._save_state(state_data)
+        self._update_state(enabled=False, **({"schedule_days": 7} if revert_suite_changes else {}))
         self._set_module_enabled_flag(False)
         self.record_event(
             action="Agendamento de cópias desativado",
@@ -340,149 +418,391 @@ class RecoveryService(ModuleService):
         state_data["repo_path"] = _validate_repo_path(raw_repo)
         return restic_bin, state_data
 
-    def init_repository(self, *, password: str) -> dict[str, Any]:
-        """Inicializa repositório restic cifrado."""
+    def _repository(self, password: str) -> ResticRepository:
         restic_bin, state_data = self._require_restic()
-        res = self.runner.run(
-            [restic_bin, "-r", state_data["repo_path"], "init"],
-            env=self._restic_env(password),
-            timeout=60.0,
+        return ResticRepository(
+            runner=self.runner,
+            binary=restic_bin,
+            repo=state_data["repo_path"],
+            password=password,
+            append_only=not self._can_delete(),
         )
-        if res.returncode != 0:
-            raise RuntimeError(f"Falha ao inicializar repositório restic: {res.stderr.strip()}")
+
+    # --- Origem, espaço e senha ---
+
+    def default_sources(self) -> list[str]:
+        return [str(p) for p in user_dirs("DOCUMENTS", "DESKTOP", "PICTURES")]
+
+    def source_paths(self) -> list[str]:
+        """Pastas que entram na cópia: as escolhidas ou, sem escolha, os documentos do usuário."""
+        chosen = self._load_state().get("include_paths") or self.default_sources()
+        return [p for p in chosen if os.path.exists(p)]
+
+    def missing_sources(self) -> list[str]:
+        """Pastas que deveriam entrar na cópia, mas sumiram ou estão num disco desconectado."""
+        state = self._load_state()
+        mounts = state["source_mounts"]
+        expected = state["include_paths"] or list(dict.fromkeys([*self.default_sources(), *mounts]))
+        missing = []
+        for path in expected:
+            if not os.path.exists(path):
+                missing.append(path)
+            elif path in mounts and mounts[path] != _mount_point(path) and _is_empty_dir(path):
+                missing.append(path)  # sobrou só o ponto de montagem
+        return missing
+
+    def _selection(self) -> SourceSelection:
+        state = self._load_state()
+        missing = set(self.missing_sources())
+        # O restic guardaria só o link de uma pasta que aponta para outro disco, não o conteúdo
+        paths = list(dict.fromkeys(os.path.realpath(p) for p in self.source_paths() if p not in missing))
+        if not paths:
+            raise BackupError("Nenhuma das pastas escolhidas para a cópia existe.")
+        return SourceSelection(
+            paths=paths,
+            skip_rebuildable=bool(state["skip_rebuildable"]),
+            max_file_bytes=int(state["max_file_mb"] or 0) * 1024**2,
+            # Copiar o próprio repositório o faria crescer a cada cópia
+            excluded=[] if is_remote(state["repo_path"]) else [os.path.realpath(state["repo_path"])],
+        )
+
+    def _limit_bytes(self) -> int | None:
+        limit = int(self._load_state().get("limit_gb") or 0)
+        return limit * 1024**3 if limit > 0 else None
+
+    def _can_delete(self) -> bool:
+        return self._load_state()["repo_type"] != "append_only_remote"
+
+    def current_config(self) -> dict[str, Any]:
+        return self._load_state()
+
+    def has_destination(self) -> bool:
+        return bool(str(self._load_state().get("repo_path") or "").strip())
+
+    def is_destination_ready(self) -> bool:
+        """Destino configurado, conectado e já preparado para receber cópias."""
+        repo = str(self._load_state().get("repo_path") or "")
+        return bool(repo) and (is_remote(repo) or (Path(repo) / "config").is_file())
+
+    def saved_password(self) -> str | None:
+        state = self._load_state()
+        return self.secrets.load(state["repo_path"]) if state.get("password_saved") else None
+
+    def remember_password(self, password: str | None) -> None:
+        """Guarda a senha no chaveiro para as cópias automáticas; None apaga a guardada."""
+        repo = self._load_state()["repo_path"]
+        if password is None:
+            self.secrets.forget(repo)
+        else:
+            self.secrets.save(repo, password)
+        self._update_state(password_saved=password is not None)
+
+    def needs_new_repository(self) -> bool:
+        """O destino ainda não foi preparado, em vez de estar só desconectado."""
+        return not self._load_state().get("initialized") and not self.is_destination_ready()
+
+    def prepare_destination(self, *, password: str) -> None:
+        """Abre o destino com esta senha ou o cria, se ainda não existir."""
+        repo = self._repository(password)
+        if repo.is_prepared():
+            try:
+                repo.open()
+                self._update_state(initialized=True)
+                return
+            except WrongPassword:
+                raise
+            except DestinationUnavailable:
+                if not repo.remote or self._load_state().get("initialized"):
+                    raise
+        elif self._load_state().get("initialized"):
+            repo.open()  # explica que o disco não está conectado
+        self.init_repository(password=password)
+
+    def init_repository(self, *, password: str) -> dict[str, Any]:
+        """Prepara o destino escolhido para receber cópias cifradas."""
+        repo = self._repository(password)
+        repo.create()
+        self._update_state(initialized=True)
         self.record_event(
             action="Repositório restic inicializado",
-            reason=f"Destino {state_data['repo_path']} preparado com cifra.",
+            reason=f"Destino {public_name(repo.repo)} preparado com cifra.",
             confirmation_state="confirmed",
             actor="user",
         )
-        return {"ok": True, "repo_path": state_data["repo_path"]}
+        return {"ok": True, "repo_path": repo.repo}
 
-    def backup_now(self, *, password: str) -> dict[str, Any]:
-        """Executa cópia pessoal restic agora, atualizando apenas last_backup_at."""
-        restic_bin, state_data = self._require_restic()
-        paths = state_data.get("include_paths") or [str(Path.home() / "Documents")]
-        argv = [restic_bin, "-r", state_data["repo_path"], "backup", "--json", "--", *paths]
-        res = self.runner.run(argv, env=self._restic_env(password), timeout=600.0)
-        if res.returncode != 0:
-            self.record_event(
-                action="Falha na cópia pessoal",
-                reason=res.stderr.strip() or "Erro ao executar restic backup.",
-                confirmation_state="failed",
-                actor="user",
+    def estimate_backup(self, *, password: str, cancel_event: threading.Event | None = None) -> dict[str, Any]:
+        """Calcula quanto a próxima cópia ocuparia, sem gravar nada."""
+        repo = self._repository(password)
+        compress = repo.open() >= 2
+        return repo.estimate(
+            self._selection(), limit=self._limit_bytes(), compress=compress, cancel_event=cancel_event
+        ).to_dict()
+
+    # --- Cópia ---
+
+    def is_auto_backup_due(self) -> bool:
+        """Cópia vencida, com destino conectado e senha guardada."""
+        state = self._load_state()
+        enabled = bool(state.get("enabled")) or self._module_enabled_flag(False)
+        return (
+            enabled
+            and bool(state.get("password_saved"))
+            and self.is_backup_overdue(state)
+            and self.runner.which("restic") is not None
+            and self.is_destination_ready()
+        )
+
+    def _make_room(
+        self,
+        repo: ResticRepository,
+        estimate: SpaceEstimate,
+        estimate_again: Callable[[], SpaceEstimate],
+        *,
+        cancel_event: threading.Event | None,
+    ) -> None:
+        """Apaga cópias antigas deste computador até a nova caber.
+
+        A mais recente e a última completa são sempre mantidas.
+        """
+        # Restos de uma cópia interrompida saem antes de qualquer versão antiga do usuário
+        repo.discard_unfinished()
+        estimate = replace(estimate, used_bytes=repo.used_bytes(), free_bytes=repo.free_bytes())
+        if estimate.fits:
+            return
+        everything = [str(item["id"]) for item in repo.snapshots()]
+        ours = [str(item["id"]) for item in repo.snapshots(only_ours=True)] if self._can_delete() else []
+        removable = [i for i in ours[:-1] if i != self._load_state()["last_complete_id"]]
+        if removable:
+            # Só apaga histórico se, sem ele, a cópia nova couber
+            minimum = repo.bytes_needed_by(*(i for i in everything if i not in removable))
+            freed = max(0, estimate.used_bytes - minimum)
+            free = None if estimate.free_bytes is None else estimate.free_bytes + freed
+            if not replace(estimate, used_bytes=minimum, free_bytes=free).fits:
+                removable = []
+        deleted = 0
+        for snapshot_id in removable:
+            if cancel_event is not None and cancel_event.is_set():
+                raise BackupCancelled("Cópia cancelada.")
+            total = estimate.used_bytes + estimate.added_bytes
+            repo.delete(snapshot_id)
+            deleted += 1
+            # A cópia nova pode reaproveitar dados que só a apagada tinha: refaz a conta
+            estimate = estimate_again()
+            if estimate.fits:
+                return
+            if estimate.used_bytes + estimate.added_bytes >= total:
+                break  # apagar não está ajudando
+        allowed = space_allowance(estimate.used_bytes, estimate.free_bytes, estimate.limit_bytes) or 0
+        message = (
+            f"A cópia precisa de {format_bytes(estimate.added_bytes)}, mas só {format_bytes(allowed)} estão "
+            "disponíveis dentro do limite. "
+        )
+        message += f"Nada foi gravado; cópias antigas apagadas: {deleted}." if deleted else "Nada foi gravado."
+        raise SpaceLimitReached(message, needed=estimate.added_bytes, allowed=allowed)
+
+    def backup_now(
+        self,
+        *,
+        password: str,
+        on_progress: Callable[[float], None] | None = None,
+        cancel_event: threading.Event | None = None,
+        initiated_by: str = "user",
+    ) -> dict[str, Any]:
+        """Copia as pastas escolhidas sem passar do limite de espaço do usuário."""
+        actor = "suite" if initiated_by == "schedule" else "user"
+        if not self._backup_lock.acquire(blocking=False):
+            raise BackupError("Já há uma cópia em andamento.")
+        try:
+            repo = self._repository(password)
+            compress = repo.open() >= 2
+            if self._load_state()["writing"]:
+                repo.discard_unfinished()  # o aplicativo foi fechado no meio da cópia anterior
+            limit = self._limit_bytes()
+            missing = self.missing_sources()
+            sources = self._selection()
+
+            def _estimate() -> SpaceEstimate:
+                return repo.estimate(sources, limit=limit, compress=compress, cancel_event=cancel_event)
+
+            estimate = _estimate()
+            if estimate.files == 0:
+                raise BackupError("Não há arquivos para copiar nas pastas escolhidas.")
+            if not estimate.fits:
+                self._make_room(repo, estimate, _estimate, cancel_event=cancel_event)
+            self._update_state(writing=True)
+            summary = repo.backup(
+                sources,
+                allowance=space_allowance(repo.used_bytes(), repo.free_bytes(), limit),
+                compress=compress,
+                on_progress=on_progress,
+                cancel_event=cancel_event,
+                background=initiated_by == "schedule",
             )
-            raise RuntimeError(f"Falha na cópia restic: {res.stderr.strip()}")
+            completed_at = now_iso()
+            partial = bool(summary["partial"] or missing)
+            # A cópia já existe: falhar ao apagar as antigas não pode fazê-la parecer perdida
+            self._update_state(last_backup_at=completed_at, initialized=True, writing=False)
+            if not partial:
+                mounts = {p: _mount_point(p) for p in self.source_paths()}
+                self._update_state(last_complete_id=str(summary["snapshot_id"]), source_mounts=mounts)
+            state = self._load_state()
+            if self._can_delete():
+                # Cópias incompletas em sequência não podem expulsar a última que tem tudo
+                repo.apply_retention(state["retention"], keep={str(state["last_complete_id"])})
+            stats = {
+                "added_bytes": estimate.added_bytes,
+                "used_bytes": repo.used_bytes(),
+                "files": int(summary.get("total_files_processed") or 0),
+                "source_bytes": int(summary.get("total_bytes_processed") or 0),
+                "snapshots": len(repo.snapshots(only_ours=True)),
+                "partial": partial,
+                "missing": missing,
+            }
+        except Exception as exc:
+            self.record_event(
+                action="Falha na cópia pessoal", reason=str(exc), confirmation_state="failed", actor=actor
+            )
+            raise
+        finally:
+            self._backup_lock.release()
 
-        completed_at = now_iso()
-        state_data["last_backup_at"] = completed_at
-        self._save_state(state_data)
+        self._update_state(last_backup_stats=stats)
+        if missing:
+            reason = f"Pastas não encontradas: {', '.join(missing)}"
+        elif partial:
+            reason = "Alguns arquivos não puderam ser lidos e ficaram fora da cópia."
+        else:
+            reason = f"Arquivos salvos em {public_name(repo.repo)}."
         self.record_event(
             action="Cópia pessoal concluída",
-            reason=f"Arquivos salvos em {state_data['repo_path']}.",
+            reason=reason,
+            confirmation_state="incomplete" if partial else "confirmed",
+            actor=actor,
+            evidence=f"Incluídos: {', '.join(sources.paths)}",
+            details=stats,
+        )
+        return {"ok": True, "completed_at": completed_at, **stats}
+
+    def delete_snapshot(self, snapshot_id: str, *, password: str) -> int:
+        """Apaga uma cópia e devolve quantos bytes foram liberados."""
+        clean_id = _validate_snapshot_id(snapshot_id)
+        if clean_id == "latest":
+            raise ValueError("Indique qual cópia apagar.")
+        if not self._can_delete():
+            raise BackupError("Este destino só aceita acréscimos: as cópias não podem ser apagadas daqui.")
+        repo = self._repository(password)
+        repo.open()
+        before = repo.used_bytes()
+        repo.delete(clean_id)
+        used = repo.used_bytes()
+        remaining = repo.snapshots(only_ours=True)
+        stats = dict(self._load_state().get("last_backup_stats") or {})
+        self._update_state(
+            last_backup_stats={**stats, "used_bytes": used, "snapshots": len(remaining)},
+            last_backup_at=str(remaining[-1]["time"]) if remaining else None,
+        )
+        self.record_event(
+            action="Cópia apagada",
+            reason=f"{format_bytes(max(0, before - used))} liberados no destino.",
             confirmation_state="confirmed",
             actor="user",
-            evidence=f"Incluídos: {', '.join(paths)}",
+            evidence=f"Instantâneo {clean_id[:8]}",
         )
-        return {"ok": True, "completed_at": completed_at, "stdout": res.stdout}
+        return max(0, before - used)
 
     def list_snapshots(self, *, password: str) -> list[ResticSnapshot]:
-        """Lista instantâneos disponíveis no repositório restic."""
-        restic_bin, state_data = self._require_restic()
-        res = self.runner.run(
-            [restic_bin, "-r", state_data["repo_path"], "snapshots", "--json"],
-            env=self._restic_env(password),
-            timeout=30.0,
-        )
-        if res.returncode != 0:
-            raise RuntimeError(f"Falha ao listar cópias: {res.stderr.strip()}")
-        raw_items = json.loads(res.stdout or "[]")
+        """Lista as cópias do destino, da mais antiga para a mais nova."""
+        repo = self._repository(password)
+        ours = {item["id"] for item in repo.snapshots(only_ours=True)}
         return [
             ResticSnapshot(
-                snapshot_id=str(item.get("id", "")),
-                short_id=str(item.get("short_id", str(item.get("id", ""))[:8])),
-                created_at=str(item.get("time", "")),
-                paths=list(item.get("paths", [])),
+                snapshot_id=str(item["id"]),
+                short_id=str(item.get("short_id", str(item["id"])[:8])),
+                created_at=str(item["time"]),
+                paths=list(item.get("paths") or []),
                 hostname=str(item.get("hostname", "")),
+                ours=item["id"] in ours,
             )
-            for item in raw_items
+            for item in repo.snapshots()
         ]
 
-    def list_snapshot_files(self, snapshot_id: str, *, password: str) -> list[str]:
-        """Lista arquivos contidos em um instantâneo específico."""
-        clean_id = _validate_snapshot_id(snapshot_id)
-        restic_bin, state_data = self._require_restic()
-        res = self.runner.run(
-            [restic_bin, "-r", state_data["repo_path"], "ls", "--json", clean_id],
-            env=self._restic_env(password),
-            timeout=30.0,
-        )
+    def latest_snapshot(self, *, password: str) -> ResticSnapshot:
+        """Cópia mais recente deste computador ou, se não houver, de qualquer outro."""
+        snapshots = self.list_snapshots(password=password)
+        if not snapshots:
+            raise BackupError("Nenhuma cópia disponível no destino.")
+        return next((s for s in reversed(snapshots) if s.ours), snapshots[-1])
+
+    def _snapshot_files(self, snapshot_id: str, *, password: str) -> list[tuple[str, int]]:
+        res = self._repository(password).run("ls", "--json", _validate_snapshot_id(snapshot_id), timeout=600.0)
         if res.returncode != 0:
-            raise RuntimeError(f"Falha ao listar arquivos do instantâneo: {res.stderr.strip()}")
-        files: list[str] = []
+            raise BackupError(f"Falha ao listar arquivos do instantâneo: {res.stderr.strip()}")
+        files: list[tuple[str, int]] = []
         for line in res.stdout.splitlines():
-            line = line.strip()
-            if not line:
-                continue
             try:
                 obj = json.loads(line)
             except json.JSONDecodeError:
                 continue
             if obj.get("type") == "file" and obj.get("path"):
-                files.append(str(obj["path"]))
+                files.append((str(obj["path"]), int(obj.get("size") or 0)))
         return files
 
+    def list_snapshot_files(self, snapshot_id: str, *, password: str) -> list[str]:
+        """Lista arquivos contidos em um instantâneo específico."""
+        return [path for path, _size in self._snapshot_files(snapshot_id, password=password)]
+
     def test_restore(self, *, password: str, sample_path: str | None = None) -> dict[str, Any]:
-        """Executa restic check e restaura uma amostra temporária, atualizando last_restore_test_at."""
-        restic_bin, state_data = self._require_restic()
-        env = self._restic_env(password)
+        """Confere a estrutura das cópias e restaura uma amostra pequena.
 
-        check_res = self.runner.run(
-            [restic_bin, "-r", state_data["repo_path"], "check"],
-            env=env,
-            timeout=120.0,
-        )
+        Restaurar a cópia inteira ocuparia, em /tmp, o tamanho de todos os arquivos do usuário.
+        """
+        repo = self._repository(password)
+        repo.open()
+        check_res = repo.run("check", timeout=3600.0)
         if check_res.returncode != 0:
-            state_data["last_restore_test_at"] = now_iso()
-            state_data["last_restore_test_result"] = f"Falha na verificação: {check_res.stderr.strip()}"
-            self._save_state(state_data)
-            raise RuntimeError(state_data["last_restore_test_result"])
+            result = f"Falha na verificação: {check_res.stderr.strip()}"
+            self._update_state(last_restore_test_at=now_iso(), last_restore_test_result=result)
+            raise BackupError(result)
 
-        snapshots = self.list_snapshots(password=password)
-        if not snapshots:
-            raise RuntimeError("Nenhuma cópia disponível para testar a restauração.")
-        latest = snapshots[-1]
-        snap_id = _validate_snapshot_id(latest.snapshot_id)
+        latest = self.latest_snapshot(password=password)
+        if sample_path:
+            sample = [sample_path]
+        else:
+            small = [
+                path
+                for path, size in self._snapshot_files(latest.snapshot_id, password=password)
+                if 0 < size <= _SAMPLE_FILE_BYTES
+            ]
+            sample = random.sample(small, min(_SAMPLE_FILES, len(small)))
+        if not sample:
+            raise BackupError("A cópia não tem arquivos pequenos para testar a restauração.")
 
         with tempfile.TemporaryDirectory(prefix="mintsec-restore-test-") as tmpdir:
-            argv = [
-                restic_bin,
-                "-r",
-                state_data["repo_path"],
+            res = repo.run(
                 "restore",
-                snap_id,
+                latest.snapshot_id,
                 "--target",
                 tmpdir,
-            ]
-            if sample_path:
-                argv.extend(["--include", sample_path])
-            restore_res = self.runner.run(argv, env=env, timeout=120.0)
-            if restore_res.returncode != 0:
-                raise RuntimeError(f"Falha ao testar restauração: {restore_res.stderr.strip()}")
-
-            restored_files = [p for p in Path(tmpdir).rglob("*") if p.is_file()]
-            if not restored_files:
-                raise RuntimeError("Teste de restauração concluiu sem arquivos restaurados.")
-            # Confirma leitura do arquivo restaurado
-            with restored_files[0].open("rb") as handle:
-                handle.read(64)
+                *(arg for path in sample for arg in ("--include", literal_pattern(path))),
+                timeout=1800.0,
+            )
+            if res.returncode != 0:
+                raise BackupError(f"Falha ao testar restauração: {res.stderr.strip()}")
+            restored = [p for p in Path(tmpdir).rglob("*") if p.is_file()]
+            if len(restored) < len(sample):
+                raise BackupError(
+                    f"Teste de restauração incompleto: {len(restored)} de {len(sample)} arquivo(s) voltaram."
+                )
+            for path in restored:
+                path.read_bytes()
 
         tested_at = now_iso()
-        state_data["last_restore_test_at"] = tested_at
-        state_data["last_restore_test_result"] = f"Aprovado ({len(restored_files)} arquivo(s) conferido(s))"
-        self._save_state(state_data)
+        result = f"Aprovado ({len(restored)} arquivo(s) conferido(s))"
+        self._update_state(last_restore_test_at=tested_at, last_restore_test_result=result)
         self.record_event(
             action="Teste de restauração concluído",
-            reason=state_data["last_restore_test_result"],
+            reason=result,
             confirmation_state="confirmed",
             actor="user",
             evidence=f"Instantâneo {latest.short_id}",
@@ -491,8 +811,8 @@ class RecoveryService(ModuleService):
             "ok": True,
             "tested_at": tested_at,
             "snapshot_id": latest.snapshot_id,
-            "files_verified": len(restored_files),
-            "result": state_data["last_restore_test_result"],
+            "files_verified": len(restored),
+            "result": result,
         }
 
     def restore_files(
@@ -516,18 +836,15 @@ class RecoveryService(ModuleService):
             raw_p = str(item_path)
             if not raw_p or "\r" in raw_p or "\n" in raw_p or "\0" in raw_p or ".." in Path(raw_p).parts:
                 raise ValueError(f"Caminho inválido para restauração: {item_path}")
-        restic_bin, state_data = self._require_restic()
-        env = self._restic_env(password)
+        repo = self._repository(password)
+        includes = [arg for item_path in paths for arg in ("--include", literal_pattern(str(item_path)))]
 
         if not overwrite_original:
             if destination_dir is None:
                 raise ValueError("Informe a pasta de destino para restauração separada.")
             dest = Path(destination_dir)
             dest.mkdir(parents=True, exist_ok=True)
-            argv = [restic_bin, "-r", state_data["repo_path"], "restore", clean_snap_id, "--target", str(dest)]
-            for item_path in paths:
-                argv.extend(["--include", item_path])
-            res = self.runner.run(argv, env=env, timeout=300.0)
+            res = repo.run("restore", clean_snap_id, "--target", str(dest), *includes)
             if res.returncode != 0:
                 raise RuntimeError(f"Falha ao restaurar arquivos: {res.stderr.strip()}")
             self.record_event(
@@ -557,10 +874,7 @@ class RecoveryService(ModuleService):
 
         preserved_items: list[PreservedItem] = []
         with tempfile.TemporaryDirectory(prefix="mintsec-stage-") as stage_dir:
-            argv = [restic_bin, "-r", state_data["repo_path"], "restore", clean_snap_id, "--target", stage_dir]
-            for item_path in paths:
-                argv.extend(["--include", item_path])
-            res = self.runner.run(argv, env=env, timeout=300.0)
+            res = repo.run("restore", clean_snap_id, "--target", stage_dir, *includes)
             if res.returncode != 0:
                 raise RuntimeError(f"Falha ao preparar versão restaurada: {res.stderr.strip()}")
 

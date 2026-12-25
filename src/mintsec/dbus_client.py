@@ -180,6 +180,18 @@ class SystemModuleClient:
                     raise RuntimeError(_DBUS_SERVICE_UNAVAILABLE_MSG) from exc
         return local_service.auto_update_signatures()
 
+    def set_domain_allowed(self, domain: str, allowed: bool, local_service: Any) -> dict[str, Any]:
+        if is_system_bus_mode():
+            try:
+                return self.call_dbus("browsing", "SetDomainAllowed", str(domain), bool(allowed), timeout=60.0)
+            except Exception as exc:
+                if not _is_bus_unavailable_error(exc):
+                    raise
+                if _disallow_unprivileged_fallback(local_service):
+                    raise RuntimeError(_DBUS_SERVICE_UNAVAILABLE_MSG) from exc
+        change = local_service.add_local_exception if allowed else local_service.remove_local_exception
+        return change(domain).to_dict()
+
     def allow_firewall_preset(
         self,
         preset_id: str,

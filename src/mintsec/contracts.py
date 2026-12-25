@@ -88,6 +88,11 @@ def atomic_write_text(path: Path, content: str, mode: int = 0o600) -> None:
 def atomic_write_json(path: Path, payload: Any, mode: int = 0o600) -> None:
     """Escreve JSON de forma atômica via arquivo temporário, fsync e os.replace."""
     serialized = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    try:
+        serialized.encode("utf-8")
+    except UnicodeEncodeError:
+        # Nomes de arquivo fora de UTF-8 só sobrevivem à ida e volta escritos com escapes
+        serialized = json.dumps(payload, indent=2) + "\n"
     atomic_write_text(path, serialized, mode=mode)
 
 

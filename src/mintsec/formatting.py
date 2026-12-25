@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import errno
+import os
 import re
 import subprocess
 
@@ -84,6 +85,17 @@ def format_error_message(exc: Exception) -> str:
         cleaned = _DBUS_ERR_PREFIX_RE.sub("", raw).strip()
         return cleaned or raw
     return exc.__class__.__name__
+
+
+def display_path(path: object) -> str:
+    """Nome de arquivo pronto para a tela: sem bytes inválidos nem caracteres que mudem a linha."""
+    text = os.fsencode(str(path)).decode("utf-8", "replace")
+    return "".join(char if char.isprintable() else "\ufffd" for char in text)
+
+
+def storable_text(text: str) -> str:
+    """Troca o que não existe em UTF-8, que bancos e arquivos de texto recusariam."""
+    return text.encode("utf-8", "replace").decode("utf-8")
 
 
 @dataclass(frozen=True)

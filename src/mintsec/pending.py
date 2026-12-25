@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import fcntl
 import threading
 import uuid
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from mintsec.contracts import PendingDecision, atomic_write_json, read_json_safe, xdg_dir
+from mintsec.contracts import PendingDecision, atomic_write_json, ensure_private_dir, read_json_safe, xdg_dir
 from mintsec.formatting import now_iso
 
 
@@ -26,6 +29,16 @@ class PendingStore:
             return (st.st_mtime_ns, st.st_size)
         except OSError:
             return None
+
+    @contextmanager
+    def _exclusive(self) -> Iterator[list[PendingDecision]]:
+        """Entrega as pendências para alterar, sem que outra thread ou processo as altere junto."""
+        with self._lock:
+            ensure_private_dir(self.path.parent, 0o700)
+            with self.path.with_name(f".{self.path.name}.lock").open("a") as handle:
+                fcntl.flock(handle, fcntl.LOCK_EX)
+                self._cached_sig = None  # relê do disco: outro processo pode ter gravado
+                yield self._load_all()
 
     def _load_all(self) -> list[PendingDecision]:
         with self._lock:
@@ -58,8 +71,7 @@ class PendingStore:
 
     def add(self, decision: PendingDecision, group_repeated: bool = True) -> PendingDecision:
         """Adiciona uma pendência ou agrupa repetição aberta do mesmo aplicativo."""
-        with self._lock:
-            items = self._load_all()
+        with self._exclusive() as items:
             if group_repeated and decision.app_name:
                 for existing in items:
                     if (
@@ -75,6 +87,7 @@ class PendingStore:
                         for path in decision.affected_paths:
                             if path not in existing.affected_paths:
                                 existing.affected_paths.append(path)
+                                existing.metadata.pop("notified", None)  # arquivo novo, aviso novo
                         existing.metadata.update(decision.metadata)
                         self._save_all(items)
                         return existing
@@ -134,8 +147,7 @@ class PendingStore:
 
     def update(self, updated: PendingDecision) -> None:
         """Atualiza uma pendência existente preservando o restante."""
-        with self._lock:
-            items = self._load_all()
+        with self._exclusive() as items:
             for idx, item in enumerate(items):
                 if item.pending_id == updated.pending_id:
                     items[idx] = updated
@@ -145,14 +157,39 @@ class PendingStore:
 
     def resolve(self, pending_id: str, resolution: str = "resolved") -> PendingDecision | None:
         """Marca uma pendência como resolvida ou dispensada."""
-        with self._lock:
-            items = self._load_all()
+        def _close(item: PendingDecision) -> None:
+            item.status = resolution
+
+        return self._change(pending_id, _close)
+
+    def _change(self, pending_id: str, change: Callable[[PendingDecision], None]) -> PendingDecision | None:
+        with self._exclusive() as items:
             for item in items:
                 if item.pending_id == pending_id:
-                    item.status = resolution
+                    change(item)
                     self._save_all(items)
                     return item
             return None
+
+    def settle_path(self, pending_id: str, path: str, *, resolution: str) -> PendingDecision | None:
+        """Encerra só um arquivo; a pendência continua aberta enquanto houver outros."""
+
+        def _settle(item: PendingDecision) -> None:
+            item.affected_paths = [p for p in item.affected_paths if p != path]
+            if not item.affected_paths:
+                item.affected_paths = [path]  # mantém no registro de que arquivo se tratava
+                item.status = resolution
+
+        return self._change(pending_id, _settle)
+
+    def mark_notified(self, pending_id: str, paths: list[str]) -> None:
+        """Marca o aviso como dado, a menos que outro arquivo tenha entrado nesse meio-tempo."""
+
+        def _mark(item: PendingDecision) -> None:
+            if set(item.affected_paths) <= set(paths):
+                item.metadata["notified"] = True
+
+        self._change(pending_id, _mark)
 
     def count_open(self) -> int:
         """Conta pendências abertas sem alocar objetos PendingDecision em hit de cache."""

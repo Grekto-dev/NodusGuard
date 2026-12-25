@@ -189,6 +189,22 @@ class SettingsPage(Gtk.Box):
         auto_card.pack_start(adb_row, False, False, 0)
         _add_divider(auto_card)
 
+        self.downloads_switch = Gtk.Switch()
+        self.downloads_switch.connect("notify::active", self._on_changed)
+        dl_row, self._downloads_title_lbl, self._downloads_sub_lbl = _make_pref_row(
+            "", "", self.downloads_switch
+        )
+        auto_card.pack_start(dl_row, False, False, 0)
+        _add_divider(auto_card)
+
+        self.app_update_switch = Gtk.Switch()
+        self.app_update_switch.connect("notify::active", self._on_changed)
+        upd_row, self._app_update_title_lbl, self._app_update_sub_lbl = _make_pref_row(
+            "", "", self.app_update_switch
+        )
+        auto_card.pack_start(upd_row, False, False, 0)
+        _add_divider(auto_card)
+
         self.dnd_switch = Gtk.Switch()
         self.dnd_switch.connect("notify::active", self._on_changed)
         dnd_row, self._dnd_title_lbl, self._dnd_sub_lbl = _make_pref_row(
@@ -581,6 +597,14 @@ class SettingsPage(Gtk.Box):
             self._auto_db_sub_lbl.set_text(tr("settings.auto_db_desc"))
             self.auto_db_switch.set_active(cfg.auto_db_update_enabled)
             set_accessible(self.auto_db_switch, tr("settings.auto_db_row"), tr("settings.auto_db_desc"))
+            self._downloads_title_lbl.set_text(tr("settings.downloads_row"))
+            self._downloads_sub_lbl.set_text(tr("settings.downloads_desc"))
+            self.downloads_switch.set_active(cfg.download_protection_enabled)
+            set_accessible(self.downloads_switch, tr("settings.downloads_row"), tr("settings.downloads_desc"))
+            self._app_update_title_lbl.set_text(tr("settings.app_update_row"))
+            self._app_update_sub_lbl.set_text(tr("settings.app_update_desc"))
+            self.app_update_switch.set_active(cfg.app_update_check_enabled)
+            set_accessible(self.app_update_switch, tr("settings.app_update_row"), tr("settings.app_update_desc"))
 
             self._dnd_title_lbl.set_text(tr("settings.dnd_row"))
             self._dnd_sub_lbl.set_text(tr("settings.dnd_desc"))
@@ -688,6 +712,8 @@ class SettingsPage(Gtk.Box):
             self.auto_scan_interval_combo.set_sensitive(cfg.auto_quick_scan_enabled)
             self.post_scan_action_combo.set_active_id(cfg.default_scan_post_action)
             self.auto_db_switch.set_active(cfg.auto_db_update_enabled)
+            self.downloads_switch.set_active(cfg.download_protection_enabled)
+            self.app_update_switch.set_active(cfg.app_update_check_enabled)
             self.dnd_switch.set_active(cfg.do_not_disturb)
             self.game_mode_switch.set_active(cfg.game_mode)
             self.restore_recs_btn.set_sensitive(bool(cfg.ignored_recommendations))
@@ -728,6 +754,8 @@ class SettingsPage(Gtk.Box):
             auto_quick_scan_enabled=auto_scan_on,
             auto_quick_scan_interval=self.auto_scan_interval_combo.get_active_id() or "daily",
             auto_db_update_enabled=self.auto_db_switch.get_active(),
+            download_protection_enabled=self.downloads_switch.get_active(),
+            app_update_check_enabled=self.app_update_switch.get_active(),
             do_not_disturb=self.dnd_switch.get_active(),
             game_mode=self.game_mode_switch.get_active(),
             notifications_grouped=self.chk_grouped.get_active(),

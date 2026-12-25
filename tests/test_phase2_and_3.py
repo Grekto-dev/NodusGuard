@@ -38,18 +38,13 @@ class Phase2And3UnitTests(unittest.TestCase):
             config_store=ConfigStore(self.root / "settings.json"),
             pending_store=PendingStore(self.root / "pending.json"),
             history_store=HistoryStore(self.root / "history.db"),
-            data_dir=self.root / "data",
         )
         warnings = browsing.detect_browser_doh(home_dir=fake_home)
         self.assertEqual(len(warnings), 1)
         self.assertEqual(warnings[0]["browser"], "Firefox")
 
-        with self.assertRaises(PermissionError):
-            browsing.authorize_external_resolver(
-                "db.corp.internal",
-                "9.9.9.9",
-                vpn_domains=["corp.internal"],
-            )
+        (ff_prof / "prefs.js").write_text('user_pref("network.trr.mode", 5);\n', encoding="utf-8")
+        self.assertEqual(browsing.detect_browser_doh(home_dir=fake_home), [])
 
     def test_network_client_isolation_and_home_gate(self) -> None:
         net = NetworkService(

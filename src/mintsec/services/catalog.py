@@ -50,6 +50,7 @@ from mintsec.services.isolation import IsolationService
 from mintsec.services.network import NetworkService
 from mintsec.services.recovery import RecoveryService
 from mintsec.services.rescue import RescueService
+from mintsec.update_check import UpdateChecker
 
 
 @dataclass(frozen=True)
@@ -141,6 +142,7 @@ class SuiteController:
         self.authorizer = authorizer or CallerAuthorizer()
         self.installer = installer or AptKitInstaller(dry_run=not is_system_bus_mode())
         self.dbus_client = SystemModuleClient(self.manifests)
+        self.app_updates = UpdateChecker((data_dir / "app_update.json") if data_dir is not None else None)
 
         common = dict(
             config_store=self.config_store,
@@ -178,7 +180,6 @@ class SuiteController:
         )
         self.browsing = BrowsingService(
             manifest=self.manifests["browsing"],
-            data_dir=data_dir,
             **common,
         )
         self.isolation = IsolationService(
@@ -328,12 +329,6 @@ class SuiteController:
         if svc is None:
             return
         svc._set_module_enabled_flag(enabled)
-        if module_id == "browsing":
-            b_state = self.browsing._load_state()
-            b_state["enabled"] = bool(enabled)
-            if enabled:
-                b_state["last_confirmed_at"] = now_iso()
-            self.browsing._save_state(b_state)
 
     def enable_module(self, module_id: str, **options: Any) -> ModuleStatus:
         """Ativa um módulo usando daemon D-Bus privilegiado quando aplicável."""
@@ -341,7 +336,8 @@ class SuiteController:
         if module_id in SYSTEM_PRIVILEGED_MODULES and self._use_system_bus():
             raw = self.dbus_client.enable(module_id, svc, options or None)
             st = ModuleStatus.from_dict(raw)
-            self._sync_user_module_flag(module_id, st.state == ModuleState.ATIVO)
+            # O filtro DNS só retorna sem erro se estiver funcionando, ainda que com listas antigas
+            self._sync_user_module_flag(module_id, module_id == "browsing" or st.state == ModuleState.ATIVO)
             if module_id == "firewall":
                 st = self._overlay_firewall_user_state(st)
                 self.history_store.record(
@@ -380,7 +376,7 @@ class SuiteController:
                 revert_suite_changes=revert_suite_changes,
             )
             st = ModuleStatus.from_dict(raw)
-            self._sync_user_module_flag(module_id, st.state == ModuleState.ATIVO)
+            self._sync_user_module_flag(module_id, module_id != "browsing" and st.state == ModuleState.ATIVO)
             if module_id == "firewall":
                 st = self._overlay_firewall_user_state(st)
                 self.history_store.record(
@@ -409,6 +405,19 @@ class SuiteController:
         self.invalidate_cache(module_id)
         self.log_event("INFO", module_id, f"Módulo desativado: {module_id}", source="controller")
         return st
+
+    def set_domain_allowed(self, domain: str, allowed: bool) -> None:
+        """Libera um domínio bloqueado pelo filtro de navegação ou volta a bloqueá-lo."""
+        clean = self.browsing.lookup_block_origin(domain)["domain"]
+        self.dbus_client.set_domain_allowed(clean, allowed, self.browsing)
+        self.history_store.record(
+            module_id="browsing",
+            action="Exceção DNS local adicionada" if allowed else "Exceção DNS local removida",
+            reason=f"Domínio: {clean}",
+            confirmation_state="confirmed",
+            actor="user",
+        )
+        self.invalidate_cache("browsing")
 
     def revoke_firewall_rule(self, rule_id: str) -> bool:
         """Revoga regra gerenciada do firewall roteando pelo serviço root no modo instalado."""
@@ -1209,6 +1218,11 @@ class SuiteController:
         elif existing is not None:
             self.antimalware.remove_schedule("auto_quick")
 
+    def is_auto_backup_due(self) -> bool:
+        """Cópia automática vencida e possível agora."""
+        cfg = self.config_store.load()
+        return not cfg.game_mode and not cfg.is_protection_paused_now() and self.recovery.is_auto_backup_due()
+
     def is_auto_scan_due(self, *, now: datetime | None = None) -> bool:
         """Verifica se uma varredura rápida automática periódica já venceu o intervalo."""
         cfg = self.config_store.load()
@@ -1218,7 +1232,7 @@ class SuiteController:
             return False
         state_data = self.antimalware._load_state()
         last_scan = state_data.get("last_scan") or {}
-        finished_raw = last_scan.get("finished_at")
+        finished_raw = state_data.get("last_periodic_scan_at") or last_scan.get("finished_at")
         if not finished_raw:
             return True
         try:
@@ -1232,6 +1246,9 @@ class SuiteController:
             cfg.auto_quick_scan_interval
         ]
         return (ref - finished_dt).total_seconds() >= interval_hours * 3600.0
+
+    def is_app_update_check_due(self) -> bool:
+        return self.config_store.load().app_update_check_enabled and self.app_updates.is_due()
 
     def ignore_recommendation(self, rec_id: str) -> SuiteConfig:
         """Oculta recomendação ignorável específica na página inicial."""
@@ -1367,7 +1384,7 @@ class SuiteController:
                         )
 
         br_st = statuses.get("browsing")
-        if br_st is not None and br_st.state == ModuleState.DESATIVADO:
+        if br_st is not None and br_st.state in (ModuleState.DESATIVADO, ModuleState.DEGRADADO):
             recs.append(
                 {
                     "rec_id": "enable_browsing",
@@ -1417,6 +1434,19 @@ class SuiteController:
                     "severity": "info",
                     "ignorable": True,
                     "action": "open_recovery",
+                    "auto_apply": False,
+                }
+            )
+
+        new_version = self.app_updates.available() if cfg.app_update_check_enabled else None
+        if new_version is not None:
+            recs.append(
+                {
+                    "rec_id": f"app_update:{new_version.replace('.', '-')}",
+                    "severity": "info",
+                    "ignorable": True,
+                    "action": "open_releases",
+                    "version": new_version,
                     "auto_apply": False,
                 }
             )

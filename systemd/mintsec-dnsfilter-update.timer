@@ -1,0 +1,10 @@
+[Unit]
+Description=NodusGuard — Atualiza as listas do filtro DNS duas vezes por dia
+
+[Timer]
+OnActiveSec=10min
+OnUnitActiveSec=12h
+RandomizedDelaySec=30min
+
+[Install]
+WantedBy=timers.target

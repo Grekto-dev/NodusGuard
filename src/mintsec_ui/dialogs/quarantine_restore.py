@@ -9,6 +9,7 @@ import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gtk  # noqa: E402
 
+from mintsec.formatting import display_path  # noqa: E402
 from mintsec.services.antimalware import AntimalwareService, QuarantineItem, RestoreCollisionError  # noqa: E402
 from mintsec_ui.a11y import relate_label, set_accessible  # noqa: E402
 from mintsec_ui.dialogs.confirm import ask_action_confirmation  # noqa: E402
@@ -66,7 +67,7 @@ def restore_quarantine_interactive(
     area.set_margin_end(18)
 
     meta_lbl = Gtk.Label(
-        label=tr("quar.meta", path=item.original_path, det=item.detection_name, sha=item.sha256[:16]),
+        label=tr("quar.meta", path=display_path(item.original_path), det=item.detection_name, sha=item.sha256[:16]),
         xalign=0.0,
     )
     meta_lbl.set_line_wrap(True)
@@ -78,7 +79,8 @@ def restore_quarantine_interactive(
 
     row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
     dest_entry = Gtk.Entry()
-    dest_entry.set_text(initial_destination or item.original_path)
+    suggested = display_path(initial_destination or item.original_path)
+    dest_entry.set_text(suggested)
     dest_entry.set_activates_default(True)
     relate_label(dest_lbl, dest_entry)
     set_accessible(dest_entry, tr("quar.dest_a11y"), tr("quar.dest_desc"))
@@ -101,7 +103,7 @@ def restore_quarantine_interactive(
         )
         if chooser.run() == Gtk.ResponseType.OK and chooser.get_filename():
             chosen_dir = Path(chooser.get_filename())
-            dest_entry.set_text(str(chosen_dir / Path(item.original_path).name))
+            dest_entry.set_text(display_path(chosen_dir / Path(item.original_path).name))
         chooser.destroy()
 
     browse_btn.connect("clicked", _on_browse)
@@ -116,6 +118,9 @@ def restore_quarantine_interactive(
 
     if resp != Gtk.ResponseType.OK or not chosen_text:
         return None
+    if chosen_text == suggested:
+        # O nome real pode ter bytes que a tela não mostra
+        chosen_text = initial_destination or item.original_path
 
     try:
         return service.restore_quarantined(

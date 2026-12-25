@@ -1,0 +1,3 @@
+# A interface do filtro DNS pertence ao NodusGuard. Sem isto, desligar e religar a rede no applet
+# faria o NetworkManager apagar o endereço dela.
+KERNEL=="nodus0", ENV{NM_UNMANAGED}="1"

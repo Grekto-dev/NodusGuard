@@ -10,6 +10,7 @@ import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gtk  # noqa: E402
 
+from mintsec.formatting import display_path  # noqa: E402
 from mintsec_ui.a11y import set_accessible  # noqa: E402
 from mintsec_ui.dialogs.confirm import ask_action_confirmation  # noqa: E402
 from mintsec_ui.dialogs.quarantine_restore import restore_quarantine_interactive  # noqa: E402
@@ -73,7 +74,7 @@ class QuarantinePage(Gtk.Box):
             self.refresh()
 
     def _build_item_card(self, item: Any) -> Gtk.Box:
-        name = Path(item.original_path).name
+        name = display_path(Path(item.original_path).name)
         card = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
         card.get_style_context().add_class("mintsec-card")
         card.pack_start(
@@ -95,7 +96,7 @@ class QuarantinePage(Gtk.Box):
         meta_lbl = Gtk.Label(
             label=tr(
                 "scans.quar_meta",
-                path=item.original_path,
+                path=display_path(item.original_path),
                 date=format_ui_datetime(item.quarantined_at),
                 size=format_ui_bytes(item.size_bytes),
             ),
@@ -138,12 +139,12 @@ class QuarantinePage(Gtk.Box):
             item=item,
         )
         if restored is not None:
-            self.status_lbl.set_text(tr("scans.restored_status", path=restored))
+            self.status_lbl.set_text(tr("scans.restored_status", path=display_path(restored)))
             self._last_sig = None
             self.app_window.refresh_all(force=False)
 
     def _on_delete(self, item: Any) -> None:
-        name = Path(item.original_path).name
+        name = display_path(Path(item.original_path).name)
         if not ask_action_confirmation(
             self.app_window,
             title=tr("quar_page.del_title"),
@@ -152,7 +153,7 @@ class QuarantinePage(Gtk.Box):
             evidence=tr(
                 "quar.confirm_evidence",
                 det=item.detection_name or tr("quar_page.col_threat"),
-                path=item.original_path,
+                path=display_path(item.original_path),
             ),
             confirm_label=tr("quar_page.del_btn"),
             confirm_effect=tr("quar_page.del_effect"),

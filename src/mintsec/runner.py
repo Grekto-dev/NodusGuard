@@ -79,6 +79,7 @@ class SubprocessRunner:
         on_line: Callable[[str], None] | None = None,
         cancel_event: threading.Event | None = None,
         pause_event: threading.Event | None = None,
+        background: bool = False,
     ) -> CommandResult:
         # Caminho rápido síncrono sem threads nem polling quando não há streaming/cancelamento/pausa
         if on_line is None and cancel_event is None and pause_event is None:
@@ -141,6 +142,13 @@ class SubprocessRunner:
                 cancelled=False,
                 timed_out=False,
             )
+
+        if background:
+            # Tarefa automática: cede CPU a tudo que o usuário estiver fazendo
+            try:
+                os.setpriority(os.PRIO_PROCESS, proc_cm.pid, 15)
+            except OSError:
+                pass
 
         def _signal_pg(p: subprocess.Popen[str], sig: int) -> None:
             try:

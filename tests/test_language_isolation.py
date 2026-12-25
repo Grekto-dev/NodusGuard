@@ -193,6 +193,9 @@ print("XEPHYR_LANG_ISOLATION_OK")
             env = dict(os.environ)
             env["DISPLAY"] = disp
             env["MINTSEC_DISABLE_TRAY"] = "1"
+            home = tempfile.TemporaryDirectory()
+            self.addCleanup(home.cleanup)
+            env["HOME"] = home.name  # os nomes das pastas pessoais de quem testa não são textos do app
             env["PYTHONPATH"] = str(repo_root / "src")
             res = subprocess.run(
                 [sys.executable, "-c", script],

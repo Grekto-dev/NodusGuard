@@ -14,6 +14,7 @@ gi.require_version("Gtk", "3.0")
 gi.require_version("Pango", "1.0")
 from gi.repository import GLib, Gtk, Pango  # noqa: E402
 
+from mintsec.formatting import display_path  # noqa: E402
 from mintsec.services.antimalware import ScanResult  # noqa: E402
 from mintsec_ui.a11y import relate_label, set_accessible  # noqa: E402
 from mintsec_ui.animations import format_eta  # noqa: E402
@@ -453,7 +454,9 @@ class ScansPage(Gtk.Box):
     def _refresh_schedules(self) -> None:
         lang = self.app_window.controller.config_store.load().language
         schedules = self.app_window.controller.antimalware.list_schedules()
-        sig = (lang, tuple((s["schedule_id"], s["scope"], s["frequency"]) for s in schedules))
+        antimalware = self.app_window.controller.antimalware
+        running = {s["schedule_id"]: antimalware.will_schedule_run(s) for s in schedules}
+        sig = (lang, tuple((s["schedule_id"], s["scope"], s["frequency"], running[s["schedule_id"]]) for s in schedules))
         if sig == self._last_sched_sig:
             return
         self._last_sched_sig = sig
@@ -513,7 +516,9 @@ class ScansPage(Gtk.Box):
                     lambda _b, sid=item["schedule_id"]: self._on_remove_schedule(sid),
                 )
                 row.pack_start(info, True, True, 0)
-                row.pack_start(make_pill(tr("common.active"), tone="ok"), False, False, 0)
+                works = running[item["schedule_id"]]
+                pill = make_pill(tr("common.active" if works else "scans.sched_not_running"), tone="ok" if works else "warn")
+                row.pack_start(pill, False, False, 0)
                 row.pack_start(rm_btn, False, False, 0)
                 self.sched_list_box.pack_start(row, False, False, 0)
         self.sched_list_box.show_all()
@@ -550,12 +555,12 @@ class ScansPage(Gtk.Box):
                 card.pack_start(make_icon_chip("security-low-symbolic", pixel_size=18, tone="warn"), False, False, 0)
 
                 info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
-                t_lbl = Gtk.Label(label=f"{Path(item.original_path).name} — {item.detection_name}", xalign=0.0)
+                t_lbl = Gtk.Label(label=f"{display_path(Path(item.original_path).name)} — {item.detection_name}", xalign=0.0)
                 t_lbl.get_style_context().add_class("mintsec-subtitle")
                 m_lbl = Gtk.Label(
                     label=tr(
                         "scans.quar_meta",
-                        path=item.original_path,
+                        path=display_path(item.original_path),
                         date=format_ui_datetime(item.quarantined_at),
                         size=format_ui_bytes(item.size_bytes),
                     ),
@@ -570,7 +575,7 @@ class ScansPage(Gtk.Box):
                 restore_btn.set_valign(Gtk.Align.CENTER)
                 set_accessible(
                     restore_btn,
-                    tr("scans.quar_restore_a11y", name=Path(item.original_path).name),
+                    tr("scans.quar_restore_a11y", name=display_path(Path(item.original_path).name)),
                     tr("scans.quar_restore_desc"),
                 )
                 restore_btn.connect("clicked", lambda _b, it=item: self._on_restore_item(it))
@@ -942,7 +947,7 @@ class ScansPage(Gtk.Box):
             unv_list.get_style_context().add_class("mintsec-card")
             unv_list.set_no_show_all(True)
             for item in result.unverified_items[:25]:
-                lbl = Gtk.Label(label=f"{item['path']} — {localize_text(item['reason'])}", xalign=0.0)
+                lbl = Gtk.Label(label=f"{display_path(item['path'])} — {localize_text(display_path(item['reason']))}", xalign=0.0)
                 lbl.set_line_wrap(True)
                 lbl.get_style_context().add_class("mintsec-muted")
                 unv_list.pack_start(lbl, False, False, 0)
@@ -962,7 +967,7 @@ class ScansPage(Gtk.Box):
             card.get_style_context().add_class("mintsec-card")
             card.pack_start(make_icon_chip("security-low-symbolic", pixel_size=18, tone="crit"), False, False, 0)
             lbl = Gtk.Label(
-                label=f"{Path(finding.path).name} — {finding.detection_name}",
+                label=f"{display_path(Path(finding.path).name)} — {finding.detection_name}",
                 xalign=0.0,
             )
             lbl.set_line_wrap(True)
@@ -970,7 +975,7 @@ class ScansPage(Gtk.Box):
             rev_btn.get_style_context().add_class("mintsec-primary-cta")
             set_accessible(
                 rev_btn,
-                tr("scans.review_a11y", name=Path(finding.path).name),
+                tr("scans.review_a11y", name=display_path(Path(finding.path).name)),
                 tr("scans.review_desc"),
             )
             rev_btn.connect("clicked", lambda _b, f=finding: self._on_review_finding(f))
@@ -983,7 +988,7 @@ class ScansPage(Gtk.Box):
     def _on_review_finding(self, finding: Any) -> None:
         if confirm_quarantine(
             self.app_window,
-            file_path=finding.path,
+            file_path=display_path(finding.path),
             detection_name=finding.detection_name,
         ):
             self.app_window.controller.antimalware.quarantine_file(
@@ -1002,7 +1007,7 @@ class ScansPage(Gtk.Box):
             item=item,
         )
         if restored is not None:
-            self.scan_status_lbl.set_text(tr("scans.restored_status", path=restored))
+            self.scan_status_lbl.set_text(tr("scans.restored_status", path=display_path(restored)))
             self.app_window.refresh_all(force=False)
 
     def _on_save_schedule(self, *_args: object) -> None:

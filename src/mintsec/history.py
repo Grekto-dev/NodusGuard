@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from mintsec.contracts import EventRecord, xdg_dir
-from mintsec.formatting import now_iso
+from mintsec.formatting import now_iso, storable_text
 
 
 class HistoryStore:
@@ -142,13 +142,13 @@ class HistoryStore:
         event = EventRecord(
             event_id=str(uuid.uuid4()),
             module_id=module_id,
-            action=action,
-            reason=reason,
+            action=storable_text(action),
+            reason=storable_text(reason),
             timestamp=timestamp or now_iso(),
             confirmation_state=confirmation_state,
             actor=actor,
-            evidence=evidence,
-            app_name=app_name,
+            evidence=storable_text(evidence),
+            app_name=storable_text(app_name),
             reversible=reversible,
             revert_action=revert_action,
             details=dict(details or {}),
@@ -174,7 +174,7 @@ class HistoryStore:
                     event.app_name,
                     1 if event.reversible else 0,
                     event.revert_action,
-                    json.dumps(event.details, ensure_ascii=False),
+                    storable_text(json.dumps(event.details, ensure_ascii=False)),
                 ),
             )
         self._invalidate_query_cache()

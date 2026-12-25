@@ -5,6 +5,41 @@ All notable changes to **NodusGuard** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-25
+
+### Added
+- **Backup Space Control** (Recovery → My files):
+  - **Calculate space** shows how much the next backup would add, already compressed and deduplicated, before anything is written.
+  - A space limit (20 GiB by default), checked before and during each backup. If the new copy would not fit, older copies made by this computer are deleted, oldest first; the latest copy and the last complete one are always kept, and copies from other computers or programs are never touched. If it still does not fit, nothing is written.
+  - Choose folders, how many old copies to keep, and the largest file size to include. Folders that programs recreate, such as caches and `node_modules`, are skipped by default.
+  - **Manage copies** lists saved copies to restore or delete, showing how much space was freed.
+  - Missing folders, such as those on a disconnected disk, are reported, and the copy is marked as incomplete.
+  - Backups can be cancelled, and the space used by an interrupted backup is given back.
+  - A warning appears when the destination is on the same disk as the original files.
+- **Automatic Backups**: run on the chosen schedule while NodusGuard is open and the destination is connected. The password is kept in the system keyring.
+- **Download Protection**: files arriving in the Downloads folder are checked once the download finishes.
+- **New Version Alerts**: checks GitHub once a day. Nothing is downloaded or installed automatically.
+- **On-Screen Threat Alerts** with a direct link to review them. Reviewing a detection made in the background now offers quarantine.
+- **Parallel Scanning**: large scans use up to 4 ClamAV processes, limited to half of the CPU and memory. On a 12-core PC, a first quick scan of about 25,000 files dropped from 38 to 11 minutes. Automatic scans run at low priority.
+
+### Fixed
+- **Safe Browsing did not block anything**: rules were generated for three placeholder domains and never loaded. It is now a real system-wide DNS filter using the HaGeZi and NoCoin lists, refreshed twice a day, with per-site exceptions. It is shown as active only when a live check confirms that lookups go through it. The NetworkManager file left by earlier versions, which changed DNS handling without filtering, is removed on upgrade.
+  - When a VPN takes over all DNS, the filter steps aside, so lookups do not leak from the VPN to the local network, and returns when the VPN disconnects. The panel explains the pause. It also refuses to replace DNS over TLS.
+- **Quick scans skipped the Desktop** on systems where its folder has a localized or custom name. Personal folders now follow the desktop's own settings.
+- **Schedules never ran**: timers were written but not enabled in systemd.
+- **Files that were never read were counted as clean**: files over 100 MB, and files more than 15 folders deep in Home, full system, and custom scans. Files up to 2,000 MB are now read at any depth, and larger ones are reported as unverified.
+- **Threats in files with unusual names could be lost**: names with line breaks or non-UTF-8 characters now keep their real path from detection to quarantine.
+- Quarantining one of several infected files with the same name no longer closes the alert for the others.
+- Alerts raised at the same time by the app and by a schedule no longer overwrite each other.
+- Scan exclusions no longer also skip items whose path merely starts with or contains the excluded one.
+- Turning the antivirus off and on again keeps its schedules.
+- **Ask when connecting USB drives** and **Group repeated alerts** were saved but had no effect.
+- **Verify backup integrity** no longer restores the whole backup to `/tmp`; it checks the repository and restores a small random sample.
+- Restoring files no longer freezes the window.
+
+### Removed
+- **Separate maintenance password on remote destinations**: the option never had any effect. Use an append-only destination instead.
+
 ## [0.3.0] - 2026-12-25
 
 ### Added

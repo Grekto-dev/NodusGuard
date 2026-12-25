@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import gc
+import os
 import time
+from pathlib import Path
 from typing import Any
 
 import gi
@@ -13,17 +15,21 @@ gi.require_version("Gtk", "3.0")
 from gi.repository import Gdk, Gio, GLib, Gtk  # noqa: E402
 
 from mintsec import APP_NAME  # noqa: E402
-from mintsec.formatting import build_error_report, format_error_message  # noqa: E402
+from mintsec.formatting import build_error_report, display_path, format_error_message  # noqa: E402
+from mintsec.restic_repo import SpaceLimitReached  # noqa: E402
 from mintsec.services.antimalware import ScanResult  # noqa: E402
 from mintsec.services.catalog import AUTO_DB_RETRY, SuiteController  # noqa: E402
+from mintsec.update_check import RELEASES_PAGE  # noqa: E402
 from mintsec_ui.a11y import set_accessible  # noqa: E402
 from mintsec_ui.actions import run_ui_task  # noqa: E402
+from mintsec_ui.desktop_notify import DesktopNotifier  # noqa: E402
 from mintsec_ui.dialogs.confirm import ask_action_confirmation  # noqa: E402
 from mintsec_ui.dialogs.error_dialog import show_error_dialog  # noqa: E402
 from mintsec_ui.dialogs.first_run import FirstRunDialog  # noqa: E402
 from mintsec_ui.dialogs.pause_protection import PauseProtectionDialog  # noqa: E402
 from mintsec_ui.dialogs.paused_app import PausedAppDialog  # noqa: E402
-from mintsec_ui.i18n import set_language, tr  # noqa: E402
+from mintsec_ui.dialogs.quarantine_restore import confirm_quarantine  # noqa: E402
+from mintsec_ui.i18n import localize_text, set_language, tr  # noqa: E402
 from mintsec_ui.pages.activity import ActivityPage  # noqa: E402
 from mintsec_ui.pages.home import HomePage  # noqa: E402
 from mintsec_ui.pages.module_detail import ModuleDetailPage  # noqa: E402
@@ -35,6 +41,7 @@ from mintsec_ui.pages.scans import ScansPage, summarize_scan_result  # noqa: E40
 from mintsec_ui.pages.settings import SettingsPage  # noqa: E402
 from mintsec_ui.theme import ThemeManager  # noqa: E402
 from mintsec_ui.tray import NodusGuardTray  # noqa: E402
+from mintsec_ui.watchers import DownloadWatcher, RemovableMediaWatcher  # noqa: E402
 from mintsec_ui.widgets import (  # noqa: E402
     ASSETS_DIR,
     friendly_module_name,
@@ -60,6 +67,12 @@ _ALL_NAV_ITEMS = (
 
 
 _AUTO_SCAN_RETRY_SECONDS = 3600.0
+_UPDATE_CHECK_RETRY_SECONDS = 6 * 3600.0
+_AUTO_BACKUP_RETRY_SECONDS = 3600.0
+_MAX_DOWNLOAD_ATTEMPTS = 3
+_DOWNLOAD_RETRY_SECONDS = 300
+_FULL_BACKUP_RETRY_SECONDS = 24 * 3600.0
+_MAX_SEPARATE_ALERTS = 5
 
 
 class SuiteWindow(Gtk.ApplicationWindow):
@@ -90,6 +103,13 @@ class SuiteWindow(Gtk.ApplicationWindow):
         # Em memória: com o disco cheio, a tentativa não chega a ser gravada no estado
         self._auto_update_not_before = 0.0
         self._auto_scan_not_before = 0.0
+        self._update_check_not_before = 0.0
+        self._auto_backup_not_before = 0.0
+        self.notifier = DesktopNotifier(controller.config_store)
+        self.download_watcher = DownloadWatcher(self._on_downloads_ready)
+        self.removable_watcher = RemovableMediaWatcher(self._on_removable_mounted)
+        self._scanning_downloads = False
+        self._download_attempts: dict[str, int] = {}
         self._use_system_titlebar: bool | None = None
         self._csd_headerbar: Gtk.HeaderBar | None = None
         self._anim_sig: int | None = None
@@ -332,6 +352,12 @@ class SuiteWindow(Gtk.ApplicationWindow):
                 self.controller.ensure_default_automation()
             except Exception:  # noqa: BLE001
                 pass
+            try:
+                self.controller.antimalware.sync_user_timers()
+            except Exception as exc:  # noqa: BLE001
+                self.controller.log_event("ERROR", "antimalware", str(exc), source="systemd")
+            self.removable_watcher.start()
+            self._sync_download_watcher()
             self._bg_timer_id = GLib.timeout_add_seconds(60, self._on_periodic_tick)
             self._refresh_bell()
             self.home_page.refresh(statuses=None)
@@ -357,6 +383,9 @@ class SuiteWindow(Gtk.ApplicationWindow):
         if self._activity_pulse_id is not None:
             GLib.source_remove(self._activity_pulse_id)
             self._activity_pulse_id = None
+        self.download_watcher.stop()
+        self.removable_watcher.stop()
+        self.notifier.close()
         self._active_tasks.clear()
         gtk_settings = Gtk.Settings.get_default()
         if gtk_settings is not None and self._anim_sig is not None:
@@ -1034,9 +1063,25 @@ class SuiteWindow(Gtk.ApplicationWindow):
             return False
         if self.controller.check_pause_expiry():
             self.refresh_all(force=False)
+        self._sync_download_watcher()
+        self.notify_new_threats()
+        now = time.monotonic()
+        if (
+            now >= self._update_check_not_before
+            and self._network_available()
+            and self.controller.is_app_update_check_due()
+        ):
+            self._update_check_not_before = now + _UPDATE_CHECK_RETRY_SECONDS
+            self._start_app_update_check()
+        if (
+            now >= self._auto_backup_not_before
+            and not self.recovery_page.busy
+            and self.controller.is_auto_backup_due()
+        ):
+            self._auto_backup_not_before = now + _AUTO_BACKUP_RETRY_SECONDS
+            self._start_auto_backup()
         if self._updating_db:
             return True  # a verificação espera a base nova
-        now = time.monotonic()
         if (
             now >= self._auto_update_not_before
             and self._network_available()
@@ -1097,6 +1142,7 @@ class SuiteWindow(Gtk.ApplicationWindow):
                 )
             else:
                 self._auto_scan_not_before = time.monotonic() + _AUTO_SCAN_RETRY_SECONDS
+            self.notify_new_threats()
             self.refresh_all(force=True)
 
         run_ui_task(
@@ -1107,6 +1153,193 @@ class SuiteWindow(Gtk.ApplicationWindow):
             activity_label=tr("win.activity_auto_scan"),
             category="antimalware",
         )
+
+    # --- Avisos na tela, downloads, dispositivos externos e versão nova ---
+
+    def notify_new_threats(self) -> None:
+        """Avisa na tela sobre ameaças ainda não anunciadas, venham de qual verificação vierem."""
+        store = self.controller.pending_store
+        fresh = [
+            p for p in store.list_open() if p.kind == "quarantine_detection" and not p.metadata.get("notified")
+        ]
+        if not fresh or self.notifier.is_suppressed():
+            return
+        review = {"review": (tr("notify.review"), self._open_notifications)}
+        grouped = self.controller.config_store.load().notifications_grouped
+        if len(fresh) == 1 or (not grouped and len(fresh) <= _MAX_SEPARATE_ALERTS):
+            sent = [
+                self.notifier.send(
+                    subject=f"threat:{item.pending_id}",
+                    title=tr("notify.threat_title"),
+                    body=tr(
+                        "notify.threat_body",
+                        name=item.app_name,
+                        det=str(item.metadata.get("detection_name") or item.evidence),
+                    ),
+                    actions=review,
+                    critical=True,
+                )
+                for item in fresh
+            ]
+        else:
+            sent = [
+                self.notifier.send(
+                    subject="threats",
+                    title=tr("notify.threats_title", count=len(fresh)),
+                    body=tr("notify.threats_body", names=", ".join(p.app_name for p in fresh[:3])),
+                    actions=review,
+                    critical=True,
+                )
+            ] * len(fresh)
+        for item, ok in zip(fresh, sent, strict=True):
+            if ok:
+                store.mark_notified(item.pending_id, item.affected_paths)
+
+    def _open_notifications(self) -> None:
+        self.present_from_tray()
+        self.navigate_to("notifications")
+
+    def _sync_download_watcher(self) -> None:
+        """Liga ou desliga a vigia de Downloads conforme as opções atuais."""
+        cfg = self.controller.config_store.load()
+        wanted = (
+            cfg.download_protection_enabled
+            and not cfg.is_protection_paused_now()
+            and self.controller.antimalware.runner.which("clamscan") is not None
+        )
+        if wanted:
+            self.download_watcher.start()
+        else:
+            self.download_watcher.stop()
+
+    def _on_downloads_ready(self, paths: list[str]) -> bool:
+        if self._scanning_downloads or self._updating_db or self.controller.config_store.load().game_mode:
+            return False
+        self._scanning_downloads = True
+
+        def _finished(outcome: ScanResult | Exception) -> None:
+            self._scanning_downloads = False
+            names = ", ".join(display_path(Path(p).name) for p in paths[:5])
+            error = outcome if isinstance(outcome, Exception) else outcome.error_message
+            if error:
+                self.controller.log_event("ERROR", "antimalware", str(error), details=names, source="clamscan")
+                self._retry_downloads(paths, names)
+                return
+            for path in paths:
+                self._download_attempts.pop(path, None)
+            self.controller.log_event(
+                "WARNING" if outcome.detections or outcome.incomplete else "INFO",
+                "antimalware",
+                summarize_scan_result(outcome),
+                details=names,
+                source="clamscan",
+            )
+            if outcome.detections:
+                self.notify_new_threats()
+                self.refresh_all(force=False)
+            elif outcome.unverified_items:
+                self._warn_unverified_downloads(names)
+
+        run_ui_task(
+            self,
+            lambda: self.controller.antimalware.run_scan(scope="download", paths=paths, initiated_by="schedule"),
+            on_success=_finished,
+            on_error=_finished,
+            activity_label=tr("win.activity_download_scan"),
+            category="antimalware",
+        )
+        return True
+
+    def _retry_downloads(self, paths: list[str], names: str) -> None:
+        """Um download que o ClamAV não conseguiu ler volta para a fila, nunca some em silêncio."""
+        again = []
+        for path in paths:
+            self._download_attempts[path] = self._download_attempts.get(path, 0) + 1
+            if self._download_attempts[path] < _MAX_DOWNLOAD_ATTEMPTS:
+                again.append(path)
+            else:
+                del self._download_attempts[path]
+        if len(again) < len(paths):
+            self._warn_unverified_downloads(names)
+        if again:
+
+            def _requeue() -> bool:
+                if self.download_watcher.active:
+                    self.download_watcher.add(again)
+                return False
+
+            GLib.timeout_add_seconds(_DOWNLOAD_RETRY_SECONDS, _requeue)
+
+    def _warn_unverified_downloads(self, names: str) -> None:
+        self.notifier.send(
+            subject="downloads-unverified",
+            title=tr("notify.unverified_title"),
+            body=tr("notify.unverified_body", names=names),
+        )
+
+    def _on_removable_mounted(self, name: str, path: str) -> None:
+        cfg = self.controller.config_store.load()
+        if not cfg.removable_media_prompt or self.controller.antimalware.runner.which("clamscan") is None:
+            return
+
+        def _scan() -> None:
+            self.present_from_tray()
+            self.navigate_to("scans", tab="scan")
+            self.scans_page.start_scan("removable", [path])
+
+        self.notifier.send(
+            subject=f"media:{path}",
+            title=tr("notify.media_title", name=name),
+            body=tr("notify.media_body"),
+            actions={"default": (tr("notify.media_scan"), _scan), "scan": (tr("notify.media_scan"), _scan)},
+        )
+
+    def _start_auto_backup(self) -> None:
+        def _ended(error: Exception | None) -> None:
+            if error is None:
+                self.controller.log_event("INFO", "recovery", "Cópia pessoal concluída", source="restic")
+                return
+            message = format_error_message(error)
+            self.controller.log_event("ERROR", "recovery", message, source="restic")
+            if isinstance(error, SpaceLimitReached):
+                self._auto_backup_not_before = time.monotonic() + _FULL_BACKUP_RETRY_SECONDS
+            self.notifier.send(
+                subject="backup-failed",
+                title=tr("notify.backup_failed"),
+                body=localize_text(message),
+                actions={"open": (tr("notify.review"), self._open_backup)},
+            )
+
+        self.recovery_page.run_backup(None, on_automatic_end=_ended)
+
+    def _open_backup(self) -> None:
+        self.present_from_tray()
+        self.navigate_to("recovery", tab="files")
+
+    def _start_app_update_check(self) -> None:
+        def _finished(version: Any) -> None:
+            if isinstance(version, str):
+                self.notifier.send(
+                    subject="app-update",
+                    title=tr("notify.update_title", version=version),
+                    body=tr("notify.update_body"),
+                    actions={"open": (tr("notify.update_open"), self.open_releases_page)},
+                )
+                self.home_page.invalidate_render_cache()
+                self.refresh_all(force=False)
+
+        run_ui_task(
+            self,
+            self.controller.app_updates.check,
+            on_success=_finished,
+            on_error=_finished,
+        )
+
+    def open_releases_page(self) -> None:
+        try:
+            Gio.AppInfo.launch_default_for_uri(RELEASES_PAGE, None)
+        except GLib.Error as exc:
+            self.show_error(exc.message, operation=tr("notify.update_open"))
 
     def quit_application(self) -> None:
         self._quitting = True
@@ -1170,6 +1403,10 @@ class SuiteWindow(Gtk.ApplicationWindow):
             self.refresh_all(force=False)
             return
 
+        if decision.kind == "quarantine_detection" and self._review_detection(decision):
+            self.refresh_all(force=False)
+            return
+
         approved = ask_action_confirmation(
             self,
             title=decision.title,
@@ -1184,6 +1421,36 @@ class SuiteWindow(Gtk.ApplicationWindow):
         if approved:
             self.controller.pending_store.resolve(decision.pending_id, resolution="reviewed")
             self.refresh_all(force=False)
+
+    def _review_detection(self, decision: Any) -> bool:
+        """Oferece a quarentena; devolve False se o usuário preferir manter o arquivo."""
+        store = self.controller.pending_store
+        for path in decision.affected_paths:
+            # Só dá por encerrado o que com certeza foi apagado ou movido. Pasta ausente é um
+            # disco desconectado, e um nome ilegível veio de uma versão que não guardava o original.
+            if not os.path.lexists(path) and os.path.isdir(os.path.dirname(path)) and "\ufffd" not in path:
+                store.settle_path(decision.pending_id, path, resolution="gone")
+        current = store.get(decision.pending_id)
+        if current is None or current.status != "open":
+            return True
+        paths = [p for p in current.affected_paths if os.path.lexists(p)]
+        if not paths:
+            return False
+        detection = str(decision.metadata.get("detection_name") or decision.evidence)
+        shown = "\n".join(display_path(p) for p in paths)
+        if not confirm_quarantine(self, file_path=shown, detection_name=detection):
+            return False
+        errors: list[Exception] = []
+        for path in paths:
+            try:
+                self.controller.antimalware.quarantine_file(
+                    path, detection_name=detection, confirmed=True, pending_id=decision.pending_id
+                )
+            except OSError as exc:
+                errors.append(exc)
+        if errors:
+            self.show_error(errors[0], operation=tr("quar.confirm_title"))
+        return True
 
     def _on_open_incident_recovery(self, decision: Any, _full_backup: bool) -> None:
         target = decision.affected_paths[0] if decision.affected_paths else None

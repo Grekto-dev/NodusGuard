@@ -158,18 +158,29 @@ class UxAutomationBackendTests(unittest.TestCase):
 
     def test_system_scan_scope_eta_stats_and_6h_12h_schedules(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            ctrl, runner, _target, _db_dir = _make_controller(Path(tmp))
+            ctrl, runner, target, _db_dir = _make_controller(Path(tmp))
 
             # Não caminhar "/" no host durante teste unitário
             ctrl.antimalware.estimate_scan_total = lambda *_args, **_kwargs: (4, True)  # type: ignore[method-assign]
+            ctrl.antimalware.resolve_scope_paths = lambda *_args, **_kwargs: [str(target)]  # type: ignore[method-assign]
+            for skipped in ("proc", "tmp"):
+                (target / skipped).mkdir()
+                (target / skipped / "x").write_text("x", encoding="utf-8")
+            listed: list[str] = []
+            original = ctrl.antimalware._run_file_list
+            ctrl.antimalware._run_file_list = (  # type: ignore[method-assign]
+                lambda argv, paths, kwargs: listed.extend(paths) or original(argv, paths, kwargs)
+            )
             stats_events: list[dict] = []
-            res = ctrl.antimalware.run_scan(scope="system", on_stats=stats_events.append)
+            with mock.patch(
+                "mintsec.services.antimalware._SYSTEM_PRUNE_PREFIXES", (str(target / "proc"), str(target / "tmp"))
+            ):
+                res = ctrl.antimalware.run_scan(scope="system", on_stats=stats_events.append)
 
             self.assertEqual(res.scope, "system")
             clam_calls = [c for c in runner.calls if c and Path(c[0]).name == "clamscan"]
             self.assertEqual(len(clam_calls), 1)
-            self.assertIn("/", clam_calls[0])
-            self.assertTrue(any(arg.startswith("--exclude-dir=") and "/proc" in arg for arg in clam_calls[0]))
+            self.assertEqual({Path(p).name for p in listed}, {f"doc_{i}.txt" for i in range(4)})
             self.assertGreaterEqual(len(stats_events), 2)
             self.assertEqual(stats_events[0]["phase"], "counting")
             self.assertEqual(stats_events[-1]["phase"], "done")
@@ -298,12 +309,16 @@ class UxAutomationBackendTests(unittest.TestCase):
                 return super().run(argv, timeout=timeout, env=env, on_line=on_line, cancel_event=cancel_event)
 
         with tempfile.TemporaryDirectory() as tmp:
-            ctrl, _runner, _target, _db_dir = _make_controller(Path(tmp))
+            ctrl, _runner, target, _db_dir = _make_controller(Path(tmp))
+            for item in target.iterdir():
+                item.unlink()
+            (target / "um").write_text("x", encoding="utf-8")
+            ctrl.antimalware.resolve_scope_paths = lambda *_a, **_kw: [str(target)]  # type: ignore[method-assign]
             ctrl.antimalware.runner = _ManyErrorsRunner(Path(tmp))
             ctrl.antimalware.estimate_scan_total = lambda *_a, **_kw: (1, True)  # type: ignore[method-assign]
             res = ctrl.antimalware.run_scan(scope="quick", incremental=False)
             self.assertEqual(len(res.inaccessible_items), 201)
-            self.assertIn("+50", res.inaccessible_items[-1]["reason"])
+            self.assertIn("+51", res.inaccessible_items[-1]["reason"])
 
             # .service + .timer criados e removidos em conjunto
             ctrl.antimalware.save_schedule(schedule_id="nightly", scope="system", frequency="daily")
@@ -324,7 +339,6 @@ class UxAutomationBackendTests(unittest.TestCase):
                 self.assertEqual(daemon.main(["--run-schedule", "nightly"]), 0)
                 clam_after = [c for c in ctrl.antimalware.runner.calls if Path(c[0]).name == "clamscan"]
                 self.assertEqual(len(clam_after), len(clam_before) + 1)
-                self.assertIn("/", clam_after[-1])
 
             ctrl.antimalware.remove_schedule("nightly")
             self.assertFalse(timer_p.exists())

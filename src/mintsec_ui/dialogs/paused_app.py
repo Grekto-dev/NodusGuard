@@ -9,6 +9,7 @@ import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gtk  # noqa: E402
 
+from mintsec.formatting import display_path  # noqa: E402
 from mintsec.contracts import PendingDecision  # noqa: E402
 from mintsec.services.catalog import SuiteController  # noqa: E402
 from mintsec_ui.a11y import set_accessible  # noqa: E402
@@ -95,7 +96,7 @@ class PausedAppDialog(Gtk.Dialog):
             hdr.get_style_context().add_class("mintsec-title")
             paths_box.pack_start(hdr, False, False, 0)
             for p in decision.affected_paths[:8]:
-                pl = Gtk.Label(label=f"• {p}", xalign=0.0)
+                pl = Gtk.Label(label=f"• {display_path(p)}", xalign=0.0)
                 pl.set_line_wrap(True)
                 paths_box.pack_start(pl, False, False, 0)
             content.pack_start(paths_box, False, False, 0)

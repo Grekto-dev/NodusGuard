@@ -1,0 +1,24 @@
+[Unit]
+Description=NodusGuard — Atualização das listas do filtro DNS
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+StateDirectory=nodusguard-dns
+StateDirectoryMode=0755
+ExecStart=/usr/bin/mint-security-dns update
+TimeoutStartSec=240
+Nice=10
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+MemoryHigh=384M
