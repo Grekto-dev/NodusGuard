@@ -1076,6 +1076,7 @@ class SuiteWindow(Gtk.ApplicationWindow):
         if (
             now >= self._auto_backup_not_before
             and not self.recovery_page.busy
+            and not any(w.get_modal() and w.get_visible() for w in Gtk.Window.list_toplevels())
             and self.controller.is_auto_backup_due()
         ):
             self._auto_backup_not_before = now + _AUTO_BACKUP_RETRY_SECONDS

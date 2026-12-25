@@ -19,6 +19,7 @@ from unittest import mock
 from gi.repository import Gio, GLib
 
 from mintsec import dns_filter, update_check
+from mintsec.backup_plan import PLAN_DEFAULTS
 from mintsec.config import ConfigStore, SuiteConfig
 from mintsec.contracts import ModuleState, load_manifests
 from mintsec.dns_filter import BLOCK_LISTS, FilterFiles, find_conflict, parse_domains, protects_system
@@ -78,12 +79,11 @@ class OptionsHaveEffectTests(unittest.TestCase):
 
     def test_every_backup_option_is_consulted(self) -> None:
         text = (SRC / "mintsec/services/recovery.py").read_text(encoding="utf-8")
-        configure = text[text.index("    def configure(") : text.index("    def enable(")]
-        elsewhere = text.replace(configure, "")
-        for option in ("limit_gb", "retention", "skip_rebuildable", "max_file_mb", "schedule_days", "include_paths"):
-            self.assertIn(f'"{option}"', configure)
-            uses = elsewhere.count(f'"{option}"')
-            self.assertGreaterEqual(uses, 2, f"{option} aparece só no valor padrão")
+        validation = text[text.index("    def _validated_plan(") : text.index("    def use_recommended(")]
+        elsewhere = text.replace(validation, "")
+        for option in PLAN_DEFAULTS:
+            self.assertIn(f'"{option}"', validation)
+            self.assertGreaterEqual(elsewhere.count(f'"{option}"'), 1, f"{option} é gravada e nunca usada")
 
 
 class UserDirsTests(_TempDirTest):

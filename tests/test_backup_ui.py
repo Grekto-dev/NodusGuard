@@ -14,7 +14,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 _SCRIPT = r"""
-import os, tempfile, time
+import os, tempfile, threading, time
 from pathlib import Path
 from unittest import mock
 import gi
@@ -29,7 +29,7 @@ from mintsec.incident import IncidentManager
 from mintsec.pending import PendingStore
 from mintsec.services.catalog import SuiteController
 from mintsec_ui.i18n import tr
-from mintsec_ui.dialogs import backup_copies
+from mintsec_ui.dialogs import backup_choice, backup_password
 from mintsec_ui.pages import recovery as page_module
 from mintsec_ui.window import SuiteWindow
 
@@ -39,6 +39,10 @@ docs = base / "Meus documentos"
 docs.mkdir()
 (docs / "carta.txt").write_text("carta\n" * 5000)
 (docs / "foto.bin").write_bytes(os.urandom(3_000_000))
+(docs / "filme.MP4").write_bytes(os.urandom(1_500_000))
+(docs / "pasta").mkdir()
+(docs / "pasta" / "a.txt").write_text("a")
+(docs / "pasta" / "b.txt").write_text("b")
 
 def pump(until=lambda: False, seconds=60.0):
     end = time.monotonic() + seconds
@@ -93,26 +97,123 @@ repo = base / "disco" / "copias"
 repo.parent.mkdir()
 page.repo_entry.set_text(str(repo))
 page._save_repo_btn.clicked()
-page._on_option_changed(include_paths=[str(docs)])
-options.limit_combo.set_active_id("5")
-options.retention_combo.set_active_id("long")
-options.max_file_combo.set_active_id("500")
-options.schedule_combo.set_active_id("1")
-options.skip_switch.set_active(False)
+assert page.busy, "o limite recomendado depende do disco escolhido"
+assert pump(idle)
 state = ctrl.recovery._load_state()
-assert (state["limit_gb"], state["retention"], state["max_file_mb"], state["schedule_days"], state["skip_rebuildable"]) == (5, "long", 500, 1, False), state
-assert state["include_paths"] == [str(docs)]
+assert state["mode"] == "recommended" and state["limit_gb"] >= 1, state
+assert options.mode_buttons["recommended"].get_active()
+page.on_option_changed(include_paths=[str(docs)])
+assert options.mode_buttons["manual"].get_active(), "mudar uma opcao passa ao manual"
+options.spins["limit_gb"].set_value(5)
+options.spins["max_file_mb"].set_value(500)
+options.spins["schedule_days"].set_value(1)
+options.combos["retention"].set_active_id("custom")
+options.switches["skip_rebuildable"].set_active(False)
+assert options.spins["limit_gb"].get_value() == 5, "atualizar a tela nao desfaz o que esta sendo digitado"
+assert pump(lambda: not options._typing, 5)
+assert options.keep_box.get_visible()
+options.keep_spins["daily"].set_value(3)
+options.flush()
+state = ctrl.recovery._load_state()
+assert (state["limit_gb"], state["retention"], state["max_file_mb"], state["schedule_days"], state["skip_rebuildable"]) == (5, "custom", 500, 1, False), state
+assert state["keep"]["daily"] == 3 and state["include_paths"] == [str(docs)], state
 before = ctrl.history_store.query(module_id="recovery", limit=50)
 page.refresh(); pump(seconds=1.0)
 assert len(ctrl.history_store.query(module_id="recovery", limit=50)) == len(before), "mostrar valores nao grava"
-options.add_folder(str(docs / "sub"))
-assert ctrl.recovery._load_state()["include_paths"] == [str(docs)], "subpasta seria redundante"
+
+# 2b. Voltar ao recomendado guarda as escolhas manuais, e o manual as devolve
+options.mode_buttons["recommended"].set_active(True)
+assert pump(idle)
+state = ctrl.recovery._load_state()
+assert state["mode"] == "recommended" and state["include_paths"] == [] and state["keep"]["daily"] == 7, state
+options.mode_buttons["manual"].set_active(True)
+state = ctrl.recovery._load_state()
+assert state["mode"] == "manual" and state["include_paths"] == [str(docs)] and state["keep"]["daily"] == 3, state
+
+# 2b2. Clicar em Recomendado logo depois de digitar nao e desfeito pelo que estava pendente
+options.spins["limit_gb"].set_value(6)
+options.mode_buttons["recommended"].set_active(True)
+assert not options.pages["what"].get_sensitive(), "opcao mudada durante o calculo se perderia"
+assert pump(idle); pump(seconds=1.0)
+assert ctrl.recovery._load_state()["mode"] == "recommended" and not options._typing
+options.mode_buttons["manual"].set_active(True)
+state = ctrl.recovery._load_state()
+assert state["limit_gb"] == 6 and state["include_paths"] == [str(docs)], state
+page.on_option_changed(limit_gb=5)
+
+# 2b3. Um valor recusado impede a copia de comecar com a regra antiga
+for spin in options.keep_spins.values(): spin.set_value(0)
+page.btn_backup_now.clicked()
+assert not page.busy and feedback(), "a copia nao pode comecar"
+options.keep_spins["daily"].set_value(3); assert options.flush()
+
+# 2c. Regras de nome e tipo; uma regra invalida nao entra e e explicada
+options.pattern_entry.set_text("rascunho*"); options.pattern_entry.activate()
+options.pattern_entry.set_text("a/b"); options.pattern_entry.activate()
+assert "a/b" in feedback() and options.pattern_entry.get_text() == "a/b", feedback()
+options.type_checks["videos"].set_active(True)
+state = ctrl.recovery._load_state()
+assert state["exclude_patterns"] == ["rascunho*"] and state["exclude_types"] == ["videos"], state
+
+# 2c2. Selecao rapida marca e desmarca de uma vez, sem mexer no resto
+def preset(name):
+    return next(c for child in options.preset_box.get_children() for c in [child.get_child()] if c.get_label() == tr("bk.preset_" + name))
+keys = str(Path.home() / ".ssh")
+preset("keys").clicked()
+assert ctrl.recovery._load_state()["include_paths"] == sorted([str(docs), keys])
+assert preset("keys").get_active()
+preset("keys").clicked()
+assert ctrl.recovery._load_state()["include_paths"] == [str(docs)]
+
+# 2d. Arvore: desmarcar um arquivo e marcar tudo de novo
+picker = backup_choice.SourcePicker(win, [str(docs)], [])
+tree = picker.tree
+def row(path):
+    found = []
+    tree.store.foreach(lambda m, p, i: found.append(p.copy()) if m[i][0] is not None and m[i][0].path == str(path) else None)
+    return found[0]
+def open_row(path):
+    tree.view.expand_row(row(path), False)
+    assert pump(lambda: tree.is_loaded(str(path)), 10), path
+pump(seconds=0.5)
+open_row(docs); open_row(docs / "pasta")
+size_col = lambda path: tree.store[row(path)][5]
+assert pump(lambda: size_col(docs / "pasta"), 10), "tamanho da pasta"
+tree.toggle(tree.store[row(docs / "pasta" / "a.txt")][0])
+assert tree.store[row(docs)][3] and tree.store[row(docs / "pasta")][3], "pastas acima ficam parciais"
+assert not tree.store[row(docs / "pasta" / "a.txt")][2] and tree.store[row(docs / "pasta" / "b.txt")][2]
+shot = os.environ.get("UI_SHOT")
+def snap(name, widget):
+    if shot:
+        from gi.repository import Gdk
+        pump(seconds=0.8)
+        window = widget.get_window()
+        Gdk.pixbuf_get_from_window(window, 0, 0, window.get_width(), window.get_height()).savev(f"{shot}-{name}.png", "png", [], [])
+snap("arvore", picker.dialog)
+GLib.idle_add(lambda: picker.dialog.response(Gtk.ResponseType.OK) and False)
+assert picker.run() == ([str(docs)], [str(docs / "pasta" / "a.txt")])
+with mock.patch.object(page_module, "SourcePicker") as fake:
+    fake.return_value.run.return_value = ([str(docs)], [str(docs / "pasta" / "a.txt")])
+    options.pick_btn.clicked()
+assert ctrl.recovery._load_state()["exclude_paths"] == [str(docs / "pasta" / "a.txt")]
+
+# 2e. O que ocupa espaco: deixar de fora direto da lista
+def leave_foto(dialog):
+    snap("espaco", dialog.dialog)
+    dialog.paths.add(str(docs / "foto.bin"))
+    dialog.dialog.destroy()
+    return dialog.paths, dialog.types
+with mock.patch.object(backup_choice.UsageDialog, "run", leave_foto):
+    options.analyze_btn.clicked()
+    assert pump(idle)
+assert ctrl.recovery._load_state()["exclude_paths"] == [str(docs / "foto.bin"), str(docs / "pasta" / "a.txt")]
+page.on_option_changed(exclude_paths=[str(docs / "pasta" / "a.txt")])
 
 # 3. Calcular espaço não cria cópia
 page.btn_estimate.clicked()
 assert page.busy and page.btn_cancel.get_visible() and not page.btn_backup_now.get_sensitive()
 assert pump(idle), "calculo nao terminou"
-assert asked == [True] and "(2 " in feedback(), feedback()
+assert asked == [True] and "(3 " in feedback(), feedback()
 assert ctrl.recovery.list_snapshots(password=PASSWORD) == []
 
 # 4. Copiar
@@ -153,31 +254,61 @@ with mock.patch.object(ctrl.recovery, "_limit_bytes", return_value=1000):
     assert not page.busy
 assert len(sent) == 1, sent
 
-# 7. Apagar pela lista
-class Dialog:
-    def __init__(self, _parent, snapshots, *, can_delete):
-        assert can_delete
-        self.choice = ("delete", snapshots[0])
-    def run(self): pass
-    def destroy(self): pass
-count = len(ctrl.recovery.list_snapshots(password=PASSWORD))
-with mock.patch.object(page_module, "BackupCopiesDialog", Dialog), mock.patch.object(page_module, "ask_action_confirmation", return_value=True):
-    page.btn_copies.clicked()
+# 7. Copias guardadas: lista, medida, nome, fixar, limpar e apagar
+copies = lambda: ctrl.recovery.list_snapshots(password=PASSWORD)
+panel = page.copies
+assert not panel.is_loaded and not panel.buttons["delete"].get_sensitive()
+page.btn_copies.clicked()
+assert options.stack.get_visible_child_name() == "copies" and pump(idle)
+count = len(copies())
+assert count >= 2 and len(panel.rows.get_children()) == count, feedback()
+panel.buttons["measure"].clicked(); assert pump(idle)
+assert set(panel._sizes) == {s.snapshot_id for s in copies()}
+page.on_copies_action("pin", [copies()[0]]); assert pump(idle)
+with mock.patch.object(page_module, "ask_copy_name", return_value="Antes, da viagem 100%"):
+    page.on_copies_action("name", [copies()[0]]); assert pump(idle)
+first = copies()[0]
+assert first.pinned and first.name == "Antes, da viagem 100%", first
+snap("copias", win)
+with mock.patch.object(page_module, "ask_action_confirmation", return_value=False) as ask:
+    page.on_option_changed(keep={"last": 1})
+    panel.buttons["clean"].clicked(); assert pump(idle)
+    assert len(copies()) == count, "sem confirmar, nada e apagado"
+panel._selected = {copies()[-1].snapshot_id}; panel._render()
+with mock.patch.object(page_module, "ask_action_confirmation", return_value=True):
+    panel.buttons["delete"].clicked()
     assert pump(lambda: feedback().startswith(tr("bk.deleted", size="@").split("@")[0])), feedback()
     pump(idle)
-assert len(ctrl.recovery.list_snapshots(password=PASSWORD)) == count - 1
+assert len(copies()) == count - 1 == len(panel.rows.get_children())
+panel.buttons["optimize"].clicked()
+assert page.busy and not page.btn_cancel.get_visible(), "o que nao da para cancelar nao oferece cancelar"
+assert not page._save_repo_btn.get_sensitive(), "trocar o destino no meio misturaria os dois"
+assert pump(idle) and page._save_repo_btn.get_sensitive()
+assert len(copies()) == count - 1
 
-# 8. Diálogo real com as cópias, e recuperação sem travar a janela
-snapshots = ctrl.recovery.list_snapshots(password=PASSWORD) or [mock.Mock(created_at="2026-01-01T00:00:00+00:00", paths=["/a"])]
-dialog = backup_copies.BackupCopiesDialog(win, snapshots, can_delete=False)
-assert len(dialog.rows.get_children()) == len(snapshots)
-dialog.destroy()
+# 8. Abrir uma copia e recuperar so o que foi marcado; depois, a copia inteira
 page.btn_backup_now.clicked(); assert pump(idle)
+assert len(panel.rows.get_children()) == len(copies()), "a lista acompanha a copia nova"
+latest = copies()[-1]
+browser = backup_choice.CopyBrowser(win, latest, "Copia", lambda f: ctrl.recovery.list_folder(latest.snapshot_id, f, password=PASSWORD))
+tree = browser.tree
+assert pump(lambda: tree.is_loaded(str(docs)), 20)
+assert not browser.dialog.get_widget_for_response(Gtk.ResponseType.OK).get_sensitive()
+tree.toggle(tree.store[row(docs)][0]); tree.toggle(tree.store[row(docs / "foto.bin")][0])
+snap("abrir", browser.dialog)
+GLib.idle_add(lambda: browser.dialog.response(Gtk.ResponseType.OK) and False)
+chosen = browser.run()
+assert sorted(os.path.basename(p) for p in chosen) == ["carta.txt", "nova.bin", "pasta"], chosen
+names = lambda folder: sorted(p.name for p in folder.rglob("*") if p.is_file())
+out = base / "parte"
+with mock.patch.object(page_module, "choose_folder", return_value=str(out)):
+    page._restore(PASSWORD, latest, paths=chosen); assert pump(idle)
+assert names(out) == ["b.txt", "carta.txt", "nova.bin"], (names(out), feedback())
 out = base / "recuperado"
 with mock.patch.object(page_module, "choose_folder", return_value=str(out)):
     page.btn_restore_other.clicked()
     assert page.busy and pump(idle)
-assert sorted(p.name for p in out.rglob("*") if p.is_file()) == ["carta.txt", "foto.bin", "nova.bin"], feedback()
+assert names(out) == ["b.txt", "carta.txt", "foto.bin", "nova.bin"], (names(out), feedback())
 
 # 9. Desligar esquece a senha e mantém as cópias
 options.auto_switch.set_active(False)
@@ -185,16 +316,17 @@ assert ctrl.recovery.saved_password() is None and not ctrl.recovery.secrets
 assert ctrl.recovery.query_status().state == ModuleState.DESATIVADO
 assert ctrl.recovery.list_snapshots(password=PASSWORD)
 
-assert backup_copies.password_problem("", None) and backup_copies.password_problem("curta", "curta")
-assert backup_copies.password_problem("bem comprida", "diferente") and not backup_copies.password_problem("bem comprida", "bem comprida")
+assert backup_password.password_problem("", None) and backup_password.password_problem("curta", "curta")
+assert backup_password.password_problem("bem comprida", "diferente") and not backup_password.password_problem("bem comprida", "bem comprida")
 
-shot = os.environ.get("UI_SHOT")
 if shot:
-    page.setup_expander.set_expanded(True)
-    pump(seconds=1.5)
-    window = win.get_window()
-    from gi.repository import Gdk
-    Gdk.pixbuf_get_from_window(window, 0, 0, window.get_width(), window.get_height()).savev(shot, "png", [], [])
+    for name in options.pages:
+        page._show_section(name)
+        pump(seconds=0.5)
+        adjustment = page.get_ancestor(Gtk.ScrolledWindow)
+        if adjustment is not None:
+            adjustment.get_vadjustment().set_value(330)
+        snap(name, win)
 win.destroy()
 pump(seconds=0.2)
 print("BACKUP_UI_OK")
@@ -218,6 +350,8 @@ class BackupUiTests(unittest.TestCase):
                     break
                 time.sleep(0.1)
             with tempfile.TemporaryDirectory() as tmp:
+                for name in ("Documents", "Pictures", ".ssh", ".config"):
+                    Path(tmp, "home", name).mkdir(parents=True)
                 env = {
                     **os.environ,
                     "DISPLAY": display,
@@ -231,7 +365,7 @@ class BackupUiTests(unittest.TestCase):
                     "HOME": f"{tmp}/home",
                 }
                 res = subprocess.run(
-                    [sys.executable, "-c", _SCRIPT], env=env, capture_output=True, text=True, timeout=240
+                    [sys.executable, "-c", _SCRIPT], env=env, capture_output=True, text=True, timeout=400
                 )
             self.assertIn("BACKUP_UI_OK", res.stdout, res.stdout + res.stderr)
         finally:

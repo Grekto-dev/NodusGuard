@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 from mintsec.auth import AuthorizationError, CallerAuthorizer
+from mintsec.backup_plan import PLAN_DEFAULTS
 from mintsec.config import ConfigStore
 from mintsec.contracts import ensure_private_dir
 from mintsec.history import HistoryStore
@@ -22,18 +23,7 @@ from mintsec.services.catalog import SuiteController
 ENABLE_OPTION_ALLOWLIST: dict[str, frozenset[str]] = {
     "antimalware": frozenset({"monitored_folders", "exclusions", "realtime_opt_in", "limits"}),
     "firewall": frozenset({"apply_essential_rules"}),
-    "recovery": frozenset(
-        {
-            "repo_path",
-            "repo_type",
-            "include_paths",
-            "schedule_days",
-            "limit_gb",
-            "retention",
-            "skip_rebuildable",
-            "max_file_mb",
-        }
-    ),
+    "recovery": frozenset({"repo_path", "repo_type", *PLAN_DEFAULTS}),
     "network": frozenset({"network_id", "is_home"}),
     "browsing": frozenset(),
     "isolation": frozenset(),

@@ -1,8 +1,6 @@
-"""Diálogos das cópias pessoais: senha do destino e lista de cópias guardadas."""
+"""Senha do destino das cópias pessoais."""
 
 from __future__ import annotations
-
-from typing import Any
 
 import gi
 
@@ -11,7 +9,7 @@ from gi.repository import Gtk  # noqa: E402
 
 from mintsec.formatting import format_error_message  # noqa: E402
 from mintsec_ui.a11y import relate_label, set_accessible  # noqa: E402
-from mintsec_ui.i18n import format_ui_datetime, localize_text, tr  # noqa: E402
+from mintsec_ui.i18n import localize_text, tr  # noqa: E402
 
 MIN_PASSWORD_LENGTH = 8
 
@@ -73,56 +71,6 @@ def ask_backup_password(parent: Gtk.Window, *, title: str, creating: bool) -> st
         return None
     finally:
         dialog.destroy()
-
-
-class BackupCopiesDialog(Gtk.Dialog):
-    """Lista as cópias, da mais nova para a mais antiga. A escolha sai em ``choice``."""
-
-    def __init__(self, parent: Gtk.Window, snapshots: list[Any], *, can_delete: bool) -> None:
-        super().__init__(title=tr("bk.copies_title"), transient_for=parent, modal=True)
-        self.choice: tuple[str, Any] | None = None
-        self.get_style_context().add_class("mintsec-dialog")
-        self.set_default_size(620, 420)
-        close = self.add_button(tr("common.close"), Gtk.ResponseType.CLOSE)
-        set_accessible(close, tr("common.close"), tr("common.close"))
-
-        area = self.get_content_area()
-        area.set_border_width(12)
-        area.set_spacing(8)
-        hint = Gtk.Label(label=tr("bk.copies_hint") if can_delete else tr("bk.copies_append_only"), xalign=0.0)
-        hint.set_line_wrap(True)
-        hint.get_style_context().add_class("mintsec-muted")
-        area.pack_start(hint, False, False, 0)
-
-        scroll = Gtk.ScrolledWindow()
-        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        self.rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        scroll.add(self.rows)
-        area.pack_start(scroll, True, True, 0)
-
-        for snapshot in reversed(snapshots):
-            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-            when = format_ui_datetime(snapshot.created_at)
-            title = when if snapshot.ours else tr("bk.copy_other", ts=when, host=snapshot.hostname)
-            text = Gtk.Label(label=f"{title}\n{', '.join(snapshot.paths)}", xalign=0.0)
-            text.set_line_wrap(True)
-            row.pack_start(text, True, True, 0)
-            actions = [("restore", tr("bk.copy_restore"), "mintsec-ghost-btn")]
-            if can_delete:
-                actions.append(("delete", tr("bk.copy_delete"), "destructive-action"))
-            for action, label, css in actions:
-                button = Gtk.Button(label=label)
-                button.set_valign(Gtk.Align.CENTER)
-                button.get_style_context().add_class(css)
-                set_accessible(button, f"{label}: {when}", label)
-                button.connect("clicked", self._on_choose, action, snapshot)
-                row.pack_start(button, False, False, 0)
-            self.rows.pack_start(row, False, False, 0)
-        self.show_all()
-
-    def _on_choose(self, _button: Gtk.Button, action: str, snapshot: Any) -> None:
-        self.choice = (action, snapshot)
-        self.response(Gtk.ResponseType.OK)
 
 
 def explain_backup_error(error: Exception) -> str:

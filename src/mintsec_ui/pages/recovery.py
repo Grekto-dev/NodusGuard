@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import threading
 from collections.abc import Callable
 from pathlib import Path
@@ -10,20 +11,26 @@ from typing import Any
 import gi
 
 gi.require_version("Gtk", "3.0")
-from gi.repository import Gtk  # noqa: E402
+from gi.repository import Gtk, Pango  # noqa: E402
 
-from mintsec.formatting import format_error_message  # noqa: E402
-from mintsec.restic_repo import BackupError, WrongPassword  # noqa: E402
+from mintsec.backup_plan import disk_choice, is_inside  # noqa: E402
+from mintsec.formatting import display_path, format_error_message  # noqa: E402
+from mintsec.restic_repo import BackupCancelled, BackupError, WrongPassword  # noqa: E402
 from mintsec_ui.a11y import relate_label, set_accessible  # noqa: E402
 from mintsec_ui.actions import run_ui_task  # noqa: E402
-from mintsec_ui.dialogs.backup_copies import (  # noqa: E402
-    BackupCopiesDialog,
-    ask_backup_password,
-    explain_backup_error,
+from mintsec_ui.dialogs.backup_choice import (  # noqa: E402
+    CopyBrowser,
+    SourcePicker,
+    UsageDialog,
+    ask_copy_name,
+    children_on_disk,
+    choose_folder,
 )
+from mintsec_ui.dialogs.backup_password import ask_backup_password, explain_backup_error  # noqa: E402
 from mintsec_ui.dialogs.confirm import ask_action_confirmation  # noqa: E402
 from mintsec_ui.i18n import format_ui_bytes, format_ui_datetime, localize_text, tr  # noqa: E402
-from mintsec_ui.pages.backup_options import BackupOptions, choose_folder  # noqa: E402
+from mintsec_ui.pages.backup_copies import CopiesPanel  # noqa: E402
+from mintsec_ui.pages.backup_options import BackupOptions  # noqa: E402
 from mintsec_ui.widgets import (  # noqa: E402
     clear_container,
     make_empty_state,
@@ -31,6 +38,9 @@ from mintsec_ui.widgets import (  # noqa: E402
     make_illustration,
     make_pill,
 )
+
+
+_MAX_DATES_SHOWN = 6
 
 
 def populate_incident_cards(
@@ -116,6 +126,9 @@ class RecoveryPage(Gtk.Box):
         self._last_options_sig: Any = None
         self._saved_destination: tuple[str, str] | None = None
         self._cancel_event: threading.Event | None = None  # existe só durante uma operação
+        # Destino e senha dele, só em memória: abrir a lista de cópias não pede a senha a cada ação
+        self._session_password: tuple[str, str] | None = None
+        self._shown_problem = ""
 
         self.notebook = Gtk.Notebook()
         self.notebook.get_style_context().add_class("mintsec-tabs")
@@ -151,7 +164,11 @@ class RecoveryPage(Gtk.Box):
         if path:
             self._preselected_path = path
             self.restore_filter_entry.set_text(path)
-            self.setup_expander.set_expanded(True)
+            self._show_section("copies")
+
+    def _show_section(self, name: str) -> None:
+        self.setup_expander.set_expanded(True)
+        self.options.show_section(name)
 
     def _build_files_tab(self) -> None:
         hero_card = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=18)
@@ -195,6 +212,7 @@ class RecoveryPage(Gtk.Box):
         self._tst_cap.get_style_context().add_class("mintsec-caption")
         self.last_tst_lbl = Gtk.Label(label="", xalign=0.0)
         self.last_tst_lbl.get_style_context().add_class("mintsec-metric-value")
+        self.last_tst_lbl.set_ellipsize(Pango.EllipsizeMode.END)
         chip_tst.pack_start(self._tst_cap, False, False, 0)
         chip_tst.pack_start(self.last_tst_lbl, False, False, 0)
 
@@ -208,6 +226,9 @@ class RecoveryPage(Gtk.Box):
         self.space_lbl.get_style_context().add_class("mintsec-metric-value")
         chip_space.pack_start(self._space_cap, False, False, 0)
         chip_space.pack_start(self.space_lbl, False, False, 0)
+        self.space_bar = Gtk.ProgressBar()
+        self.space_bar.set_no_show_all(True)
+        chip_space.pack_start(self.space_bar, False, False, 2)
         metrics_row.pack_start(chip_space, True, True, 0)
         hero_body.pack_start(metrics_row, False, False, 0)
 
@@ -253,10 +274,17 @@ class RecoveryPage(Gtk.Box):
         exp_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         exp_box.set_margin_top(10)
 
+        self.options = BackupOptions(self)
+        exp_box.pack_start(self.options, False, False, 0)
+        destination = self.options.pages["destination"]
+        copies = self.options.pages["copies"]
+        self.copies = CopiesPanel(self)
+        copies.pack_start(self.copies, False, False, 0)
+
         self._guidance_lbl = Gtk.Label(label="", xalign=0.0)
         self._guidance_lbl.set_line_wrap(True)
         self._guidance_lbl.get_style_context().add_class("mintsec-muted")
-        exp_box.pack_start(self._guidance_lbl, False, False, 0)
+        destination.pack_start(self._guidance_lbl, False, False, 0)
 
         repo_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         self._repo_lbl = Gtk.Label(label="", xalign=0.0)
@@ -276,10 +304,7 @@ class RecoveryPage(Gtk.Box):
         repo_row.pack_start(self._choose_repo_btn, False, False, 0)
         repo_row.pack_start(self.repo_type_combo, False, False, 0)
         repo_row.pack_start(self._save_repo_btn, False, False, 0)
-        exp_box.pack_start(repo_row, False, False, 0)
-
-        self.options = BackupOptions(self._on_option_changed, self._on_auto_toggled)
-        exp_box.pack_start(self.options, False, False, 0)
+        destination.pack_start(repo_row, False, False, 0)
 
         filter_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         self._filter_lbl = Gtk.Label(label="", xalign=0.0)
@@ -287,14 +312,14 @@ class RecoveryPage(Gtk.Box):
         relate_label(self._filter_lbl, self.restore_filter_entry)
         filter_row.pack_start(self._filter_lbl, False, False, 0)
         filter_row.pack_start(self.restore_filter_entry, True, True, 0)
-        exp_box.pack_start(filter_row, False, False, 0)
+        copies.pack_start(filter_row, False, False, 0)
 
         extra_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         self.btn_test_restore = Gtk.Button(label="")
         self.btn_test_restore.get_style_context().add_class("mintsec-ghost-btn")
         self.btn_test_restore.connect("clicked", self._on_test_restore)
         extra_row.pack_start(self.btn_test_restore, False, False, 0)
-        exp_box.pack_start(extra_row, False, False, 0)
+        copies.pack_start(extra_row, False, False, 0)
 
         self.setup_expander.add(exp_box)
         cfg_card.pack_start(self.setup_expander, False, False, 0)
@@ -377,6 +402,7 @@ class RecoveryPage(Gtk.Box):
             button.set_label(tr(key))
             set_accessible(button, tr(key), tr(f"{key}_desc"))
         self.options.apply_language()
+        self.copies.apply_language()
 
         self._filter_lbl.set_text(tr("rec.filter_label"))
         self.restore_filter_entry.set_placeholder_text(tr("rec.filter_placeholder"))
@@ -421,8 +447,10 @@ class RecoveryPage(Gtk.Box):
                 self._saved_destination = destination
                 self.repo_entry.set_text(repo_val)
                 self.repo_type_combo.set_active_id(destination[1])
+                self._session_password = None
+                self.copies.show_copies(None, can_change=self._can_change_copies(restic_cfg))
                 if not repo_val:
-                    self.setup_expander.set_expanded(True)
+                    self._show_section("destination")
             self._refresh_options(restic_cfg)
             self._show_space(restic_cfg)
 
@@ -435,6 +463,7 @@ class RecoveryPage(Gtk.Box):
             tst_res = localize_text(restic_cfg.get("last_restore_test_result")) or tr("rec.last_test_never")
             self.last_bk_lbl.set_text(last_bk)
             self.last_tst_lbl.set_text(f"{last_tst} · {tst_res}" if restic_cfg.get("last_restore_test_at") else tst_res)
+            self.last_tst_lbl.set_tooltip_text(self.last_tst_lbl.get_text())
             self._refresh_timeshift(st.details.get("timeshift", {}), lang)
         else:
             self.last_bk_lbl.set_text(tr("common.checking"))
@@ -665,11 +694,15 @@ class RecoveryPage(Gtk.Box):
 
     def _show_space(self, config: dict[str, Any]) -> None:
         stats = config.get("last_backup_stats") or {}
+        limit = int(config.get("limit_gb") or 0)
+        self.space_bar.set_visible(bool(stats and limit))
         if not stats:
             self.space_lbl.set_text("—")
             return
-        used = format_ui_bytes(int(stats.get("used_bytes") or 0))
-        limit = int(config.get("limit_gb") or 0)
+        used_bytes = int(stats.get("used_bytes") or 0)
+        used = format_ui_bytes(used_bytes)
+        if limit:
+            self.space_bar.set_fraction(min(1.0, used_bytes / (limit * 1024**3)))
         space = tr("bk.space_of", used=used, limit=limit) if limit else used
         self.space_lbl.set_text(f"{space} · {tr('bk.copies_count', count=stats.get('snapshots', 0))}")
 
@@ -677,20 +710,108 @@ class RecoveryPage(Gtk.Box):
         try:
             change()
         except (ValueError, RuntimeError, OSError) as exc:
-            self.files_feedback.set_text(explain_backup_error(exc))
+            self._shown_problem = explain_backup_error(exc)
+            self.files_feedback.set_text(self._shown_problem)
             return False
+        else:
+            if self._shown_problem and self.files_feedback.get_text() == self._shown_problem:
+                self.files_feedback.set_text("")
         finally:
             self._last_options_sig = None
             self.app_window.controller.invalidate_cache("recovery")
             self.app_window.refresh_all(force=True)
         return True
 
-    def _on_option_changed(self, **option: Any) -> None:
-        self._apply(lambda: self.app_window.controller.recovery.configure(**option))
+    def on_option_changed(self, **option: Any) -> bool:
+        recovery = self.app_window.controller.recovery
+        before = recovery.current_config()
+        accepted = self._apply(lambda: recovery.configure(**option))
+        if accepted and before["mode"] == "recommended" and before["saved_manual"]:
+            self.files_feedback.set_text(tr("bk.manual_restored"))
+        return accepted
+
+    def _reload_options(self) -> None:
+        """Devolve os controles ao que está gravado, quando uma mudança não foi adiante."""
+        self._last_options_sig = None
+        self.refresh()
+
+    def on_mode_chosen(self, mode: str) -> None:
+        recovery = self.app_window.controller.recovery
+        if self.busy or not self.options.flush():
+            self._reload_options()
+        elif mode == "manual":
+            self._apply(recovery.use_manual)
+        else:
+            self._use_recommended(tr("bk.recommended_on"))
+
+    def _use_recommended(self, message: str) -> None:
+        recovery = self.app_window.controller.recovery
+
+        def _done(_result: Any) -> None:
+            limit = recovery.current_config()["limit_gb"]
+            self.files_feedback.set_text(f"{message} {tr('bk.recommended_limit', limit=limit)}")
+
+        self._last_options_sig = None
+        self._run(
+            lambda cancel, _progress: recovery.use_recommended(cancel_event=cancel),
+            label=tr("bk.recommending"),
+            on_success=_done,
+            failure_key="bk.recommend_failed",
+            locks_options=True,
+        )
+
+    def _chosen_items(self) -> tuple[list[str], list[str]]:
+        recovery = self.app_window.controller.recovery
+        config = recovery.current_config()
+        return config["include_paths"] or recovery.source_paths(), config["exclude_paths"]
+
+    def on_pick_sources(self) -> None:
+        chosen = SourcePicker(self.app_window, *self._chosen_items()).run()
+        if chosen is not None:
+            self.on_option_changed(include_paths=chosen[0], exclude_paths=chosen[1])
+
+    def on_analyze(self) -> None:
+        if not self.options.flush():
+            return
+        self.files_feedback.set_text(tr("bk.analyzing"))
+        self._run(
+            lambda cancel, _progress: self.app_window.controller.recovery.analyze_sources(cancel_event=cancel),
+            label=tr("bk.analyzing"),
+            on_success=self._show_usage,
+            failure_key="bk.estimate_failed",
+        )
+
+    def _show_usage(self, report: Any) -> None:
+        self.files_feedback.set_text(
+            tr("bk.usage_total", size=format_ui_bytes(report.total_bytes), files=report.files)
+        )
+        left_out = UsageDialog(self.app_window, report).run()
+        if left_out is None or not any(left_out):
+            return
+        paths, types = left_out
+        roots, excluded = self._chosen_items()
+        choice = disk_choice(roots, excluded)
+        for path in paths:
+            # A análise segue os links das pastas escolhidas; a escolha guarda o caminho que o usuário vê
+            for root in roots:
+                real = os.path.realpath(root)
+                if is_inside(path, real):
+                    choice.leave_out(root + path[len(real) :], children_on_disk)
+        if not choice.roots:
+            self.files_feedback.set_text(tr("bk.pick_none"))
+            return
+        known_types = self.app_window.controller.recovery.current_config()["exclude_types"]
+        self.on_option_changed(
+            include_paths=sorted(choice.roots),
+            exclude_paths=sorted(choice.excluded),
+            exclude_types=[*known_types, *types],
+        )
 
     def _on_choose_repo(self, *_args: object) -> None:
         folder = choose_folder(self.app_window, tr("bk.choose_destination"))
-        if folder:
+        if folder and folder != folder.encode("utf-8", "replace").decode("utf-8"):
+            self.files_feedback.set_text(tr("bk.destination_bad_name", folder=display_path(folder)))
+        elif folder:
             # Uma pasta própria evita misturar as cópias com arquivos que já estejam lá
             ready = (Path(folder) / "config").is_file() and (Path(folder) / "snapshots").is_dir()
             self.repo_entry.set_text(folder if ready else str(Path(folder) / "NodusGuard-copias"))
@@ -701,6 +822,8 @@ class RecoveryPage(Gtk.Box):
         recovery = self.app_window.controller.recovery
         if self._apply(lambda: recovery.configure(repo_path=repo_path, repo_type=repo_type)):
             self.files_feedback.set_text(tr("rec.repo_saved_msg"))
+            if repo_path and recovery.current_config()["mode"] == "recommended":
+                self._use_recommended(tr("rec.repo_saved_msg"))  # o limite depende do disco escolhido
 
     def _ask_password(self, title: str, *, creating: bool = False) -> str | None:
         return ask_backup_password(self.app_window, title=title, creating=creating)
@@ -709,22 +832,32 @@ class RecoveryPage(Gtk.Box):
         """Senha guardada ou digitada; None se faltar destino ou o usuário desistir."""
         recovery = self.app_window.controller.recovery
         if not recovery.has_destination():
-            self.setup_expander.set_expanded(True)
+            self._show_section("destination")
             self.files_feedback.set_text(tr("bk.need_destination"))
             return None
         creating = recovery.needs_new_repository()
         if creating and not may_create:
             self.files_feedback.set_text(tr("rec.restore_empty_msg"))
             return None
-        return recovery.saved_password() or self._ask_password(title, creating=creating)
+        repo_path = recovery.current_config()["repo_path"]
+        remembered = self._session_password[1] if self._session_password and self._session_password[0] == repo_path else None
+        return recovery.saved_password() or remembered or self._ask_password(title, creating=creating)
 
-    def _set_busy(self, cancel_event: threading.Event | None) -> None:
+    def _set_busy(
+        self, cancel_event: threading.Event | None, *, can_cancel: bool = True, locks_options: bool = False
+    ) -> None:
         self._cancel_event = cancel_event
         for button in (self.btn_backup_now, self.btn_restore_other, self.btn_estimate, self.btn_copies):
             button.set_sensitive(cancel_event is None)
-        self.btn_test_restore.set_sensitive(cancel_event is None)
-        self.btn_cancel.set_visible(cancel_event is not None)
+        self.btn_cancel.set_visible(cancel_event is not None and can_cancel)
         self.btn_cancel.set_sensitive(True)
+        self.options.set_editable(cancel_event is None or not locks_options)
+        # Trocar o destino no meio misturaria o resultado de um com os dados do outro
+        for widget in (self.repo_entry, self.repo_type_combo, self._choose_repo_btn, self._save_repo_btn):
+            widget.set_sensitive(cancel_event is None)
+        for widget in (self.btn_test_restore, self.options.analyze_btn, *self.options.mode_buttons.values()):
+            widget.set_sensitive(cancel_event is None)
+        self.copies.set_busy(cancel_event is not None)
 
     def _on_cancel(self, *_args: object) -> None:
         if self._cancel_event is not None:
@@ -740,12 +873,15 @@ class RecoveryPage(Gtk.Box):
         on_success: Callable[[Any], None],
         failure_key: str,
         on_failure: Callable[[Exception], None] | None = None,
+        can_cancel: bool = True,
+        locks_options: bool = False,
     ) -> None:
         """Executa uma operação de cópia por vez, fora da interface."""
         if self.busy:
+            self.files_feedback.set_text(tr("bk.busy"))
             return
         cancel_event = threading.Event()
-        self._set_busy(cancel_event)
+        self._set_busy(cancel_event, can_cancel=can_cancel, locks_options=locks_options)
 
         def _done(result: Any) -> None:
             self._set_busy(None)
@@ -756,8 +892,10 @@ class RecoveryPage(Gtk.Box):
         def _failed(exc: Exception) -> None:
             self._set_busy(None)
             recovery = self.app_window.controller.recovery
-            if isinstance(exc, WrongPassword) and recovery.saved_password() is not None:
-                recovery.remember_password(None)  # deixou de valer: pedir de novo na próxima
+            if isinstance(exc, WrongPassword):
+                self._session_password = None
+                if recovery.saved_password() is not None:
+                    recovery.remember_password(None)  # deixou de valer: pedir de novo na próxima
             self.app_window.controller.invalidate_cache("recovery")
             self.files_feedback.set_text(tr(failure_key, err=explain_backup_error(exc)))
             if on_failure is not None:
@@ -777,6 +915,8 @@ class RecoveryPage(Gtk.Box):
         )
 
     def _on_backup_now(self, *_args: object) -> None:
+        if not self.options.flush():
+            return
         password = self._password_for(tr("rec.pw_backup_title"), may_create=True)
         if password is not None:
             self.run_backup(password)
@@ -785,29 +925,42 @@ class RecoveryPage(Gtk.Box):
         """Faz uma cópia; ``on_automatic_end`` indica que ela foi iniciada pela agenda."""
         recovery = self.app_window.controller.recovery
         automatic = on_automatic_end is not None
+        list_again = self.copies.is_loaded
 
-        def _work(cancel_event: threading.Event, on_progress: Any) -> dict[str, Any]:
+        def _work(cancel_event: threading.Event, on_progress: Any) -> tuple[dict[str, Any], list[Any] | None]:
             # O chaveiro pode demorar a responder: consultado aqui, fora da interface
             secret = password or recovery.saved_password()
             if secret is None:
                 raise BackupError("O chaveiro está bloqueado e a senha das cópias não pôde ser lida.")
             if not automatic:
                 recovery.prepare_destination(password=secret)
-            return recovery.backup_now(
+            result = recovery.backup_now(
                 password=secret,
                 cancel_event=cancel_event,
                 on_progress=(lambda part: on_progress(int(part * 1000), 1000, "")) if on_progress else None,
                 initiated_by="schedule" if automatic else "user",
             )
+            try:
+                return result, recovery.list_snapshots(password=secret) if list_again else None
+            except BackupError:
+                return result, None  # a cópia terminou bem; a lista pode ser lida de novo depois
 
-        def _done(result: dict[str, Any]) -> None:
+        def _done(outcome: tuple[dict[str, Any], list[Any] | None]) -> None:
+            result, copies = outcome
+            self._show_copies(copies)
             message = tr(
                 "bk.done_partial" if result["partial"] and not result["missing"] else "bk.done",
                 added=format_ui_bytes(result["added_bytes"]),
                 used=format_ui_bytes(result["used_bytes"]),
             )
             if result["missing"]:
-                message += " " + tr("bk.missing", folders=", ".join(result["missing"]))
+                message += " " + tr("bk.missing", folders=", ".join(map(display_path, result["missing"])))
+            if result["other_disks"]:
+                message += " " + tr("bk.other_disks", folders=", ".join(map(display_path, result["other_disks"])))
+            if result["links_only"]:
+                message += " " + tr("bk.links_only", folders=", ".join(map(display_path, result["links_only"])))
+            if result["cleanup_error"]:
+                message += " " + tr("bk.cleanup_failed", err=localize_text(result["cleanup_error"]))
             self.files_feedback.set_text(message)
             if on_automatic_end is not None:
                 on_automatic_end(None)
@@ -821,6 +974,8 @@ class RecoveryPage(Gtk.Box):
         )
 
     def _on_estimate(self, *_args: object) -> None:
+        if not self.options.flush():
+            return
         password = self._password_for(tr("bk.estimate"), may_create=True)
         if password is None:
             return
@@ -857,15 +1012,14 @@ class RecoveryPage(Gtk.Box):
             parts.append(tr("bk.same_disk"))
         return " ".join(parts)
 
-    def _on_auto_toggled(self, active: bool) -> None:
+    def on_auto_toggled(self, active: bool) -> None:
         recovery = self.app_window.controller.recovery
         if not active:
             self._apply(lambda: (recovery.remember_password(None), recovery.disable()))
             return
         password = self._password_for(tr("bk.auto"), may_create=True)
         if password is None or self.busy:
-            self._last_options_sig = None
-            self.refresh()
+            self._reload_options()
             return
 
         def _work(_cancel_event: threading.Event, _on_progress: Any) -> None:
@@ -880,6 +1034,7 @@ class RecoveryPage(Gtk.Box):
             label=tr("bk.auto"),
             on_success=lambda _result: self.files_feedback.set_text(tr("bk.auto_on")),
             failure_key="bk.auto_failed",
+            can_cancel=False,
         )
 
     def _on_test_restore(self, *_args: object) -> None:
@@ -897,65 +1052,180 @@ class RecoveryPage(Gtk.Box):
                 )
             ),
             failure_key="rec.test_fail_msg",
+            can_cancel=False,
         )
 
+    # --- Cópias guardadas ---
+
+    @staticmethod
+    def _can_change_copies(config: dict[str, Any]) -> bool:
+        return config["repo_type"] != "append_only_remote"
+
+    def _show_copies(self, snapshots: list[Any] | None) -> None:
+        config = self.app_window.controller.recovery.current_config()
+        self.copies.show_copies(snapshots, can_change=self._can_change_copies(config))
+
     def _on_manage_copies(self, *_args: object) -> None:
+        self._show_section("copies")
+        if not self.copies.is_loaded:
+            self.on_copies_action("load", [])
+
+    def on_copies_action(self, action: str, snapshots: list[Any]) -> None:
+        if self.busy:
+            self.files_feedback.set_text(tr("bk.busy"))
+            return
         password = self._password_for(tr("bk.manage"), may_create=False)
         if password is None:
             return
+        recovery = self.app_window.controller.recovery
+        if action == "load":
+            self._change_copies(password, lambda: None, label=tr("bk.listing"), message=lambda _r: "")
+        elif action == "measure":
+            self._measure_copies(password)
+        elif action == "clean":
+            self._clean_copies(password)
+        elif action == "optimize":
+            self._change_copies(
+                password,
+                lambda: recovery.optimize(password=password),
+                label=tr("bk.optimizing"),
+                message=lambda freed: tr("bk.optimized", size=format_ui_bytes(freed)),
+            )
+        elif action == "delete":
+            self._confirm_delete(password, lambda: snapshots, summary_key="bk.delete_summary")
+        elif action == "open":
+            self._browse_copy(password, snapshots[0])
+        elif action == "restore":
+            self._restore(password, snapshots[0])
+        elif action == "pin":
+            self._label_copy(password, snapshots[0], pinned=not snapshots[0].pinned)
+        elif action == "name":
+            name = ask_copy_name(self.app_window, snapshots[0].name)
+            if name is not None:
+                self._label_copy(password, snapshots[0], name=name)
+
+    def _change_copies(
+        self, password: str, change: Callable[[], Any], *, label: str, message: Callable[[Any], str]
+    ) -> None:
+        """Executa ``change`` e mostra a lista atualizada."""
+        recovery = self.app_window.controller.recovery
+        repo_path = recovery.current_config()["repo_path"]
+
+        def _done(outcome: tuple[Any, list[Any]]) -> None:
+            result, snapshots = outcome
+            self._session_password = (repo_path, password)
+            same_destination = recovery.current_config()["repo_path"] == repo_path
+            self._show_copies(snapshots if same_destination else None)
+            self.files_feedback.set_text(message(result))
+
         self._run(
-            lambda _cancel, _progress: self.app_window.controller.recovery.list_snapshots(password=password),
-            label=tr("bk.listing"),
-            on_success=lambda snapshots: self._show_copies(snapshots, password),
-            failure_key="bk.list_failed",
+            lambda _cancel, _progress: (change(), recovery.list_snapshots(password=password)),
+            label=label,
+            on_success=_done,
+            failure_key="bk.copies_failed",
+            can_cancel=False,
         )
 
-    def _show_copies(self, snapshots: list[Any], password: str) -> None:
-        if not snapshots:
-            self.files_feedback.set_text(tr("rec.restore_empty_msg"))
-            return
-        can_delete = self.repo_type_combo.get_active_id() != "append_only_remote"
-        dialog = BackupCopiesDialog(self.app_window, snapshots, can_delete=can_delete)
-        dialog.run()
-        choice = dialog.choice
-        dialog.destroy()
-        if choice is None:
-            return
-        action, snapshot = choice
-        if action == "restore":
-            self._restore(password, snapshot)
-        else:
-            self._delete_copy(password, snapshot, last=snapshot.ours and sum(s.ours for s in snapshots) == 1)
-
-    def _delete_copy(self, password: str, snapshot: Any, *, last: bool) -> None:
-        when = format_ui_datetime(snapshot.created_at)
-        confirmed = ask_action_confirmation(
-            self.app_window,
-            title=tr("bk.copy_delete"),
-            summary=tr("bk.delete_last_summary" if last else "bk.delete_summary", ts=when),
-            actor=tr("rec.files_title"),
-            evidence=", ".join(snapshot.paths),
-            confirm_label=tr("bk.copy_delete"),
-            confirm_effect=tr("bk.delete_effect"),
-            destructive=True,
+    def _label_copy(self, password: str, snapshot: Any, **label: Any) -> None:
+        recovery = self.app_window.controller.recovery
+        self._change_copies(
+            password,
+            lambda: recovery.label_snapshot(snapshot.snapshot_id, password=password, **label),
+            label=tr("bk.labeling"),
+            message=lambda _id: tr("bk.labeled"),
         )
-        if not confirmed:
-            return
+
+    def _measure_copies(self, password: str) -> None:
+        self.files_feedback.set_text(tr("bk.measuring"))
+
+        def _done(sizes: dict[str, int]) -> None:
+            self.copies.show_sizes(sizes)
+            self.files_feedback.set_text(tr("bk.measured"))
+
         self._run(
-            lambda _cancel, _progress: self.app_window.controller.recovery.delete_snapshot(
-                snapshot.snapshot_id, password=password
+            lambda cancel, on_progress: self.app_window.controller.recovery.copy_sizes(
+                password=password,
+                cancel_event=cancel,
+                on_progress=(lambda part: on_progress(int(part * 1000), 1000, "")) if on_progress else None,
             ),
-            label=tr("bk.deleting"),
-            on_success=lambda freed: self.files_feedback.set_text(tr("bk.deleted", size=format_ui_bytes(freed))),
-            failure_key="bk.delete_failed",
+            label=tr("bk.measuring"),
+            on_success=_done,
+            failure_key="bk.copies_failed",
         )
+
+    def _clean_copies(self, password: str) -> None:
+        recovery = self.app_window.controller.recovery
+
+        def _expired() -> list[Any]:
+            ids = set(recovery.expired_snapshots(password=password))
+            return [s for s in recovery.list_snapshots(password=password) if s.snapshot_id in ids]
+
+        self._confirm_delete(password, _expired, summary_key="bk.clean_summary")
+
+    def _confirm_delete(self, password: str, find: Callable[[], list[Any]], *, summary_key: str) -> None:
+        """Calcula o espaço que voltaria e só apaga depois de o usuário confirmar."""
+        recovery = self.app_window.controller.recovery
+
+        def _work(cancel: threading.Event, _progress: Any) -> tuple[list[Any], int, bool]:
+            found = find()
+            ids = {s.snapshot_id for s in found}
+            freed = recovery.space_freed_by(sorted(ids), password=password) if found and not cancel.is_set() else 0
+            remaining = [s for s in recovery.list_snapshots(password=password) if s.snapshot_id not in ids]
+            if cancel.is_set():
+                raise BackupCancelled("Cálculo cancelado.")
+            return found, freed, any(s.ours for s in remaining)
+
+        def _confirm(outcome: tuple[list[Any], int, bool]) -> None:
+            found, freed, any_left = outcome
+            if not found:
+                self.files_feedback.set_text(tr("bk.clean_none"))
+                return
+            dates = ", ".join(format_ui_datetime(s.created_at) for s in found[:_MAX_DATES_SHOWN])
+            if len(found) > _MAX_DATES_SHOWN:
+                dates += " " + tr("bk.and_more", count=len(found) - _MAX_DATES_SHOWN)
+            summary = tr(summary_key, count=len(found), size=format_ui_bytes(freed))
+            hosts = sorted({s.hostname for s in found if not s.ours})
+            if hosts:
+                summary += " " + tr("bk.delete_other_hosts", hosts=", ".join(hosts))
+            if not any_left:
+                summary += " " + tr("bk.delete_none_left")
+            confirmed = ask_action_confirmation(
+                self.app_window,
+                title=tr("bk.copies_delete"),
+                summary=summary,
+                actor=tr("rec.files_title"),
+                evidence=dates,
+                confirm_label=tr("bk.copies_delete"),
+                confirm_effect=tr("bk.delete_effect"),
+                destructive=True,
+            )
+            if confirmed:
+                self._change_copies(
+                    password,
+                    lambda: recovery.delete_snapshots([s.snapshot_id for s in found], password=password),
+                    label=tr("bk.deleting"),
+                    message=lambda size: tr("bk.deleted", size=format_ui_bytes(size)),
+                )
+
+        self._run(_work, label=tr("bk.estimating"), on_success=_confirm, failure_key="bk.copies_failed")
+
+    def _browse_copy(self, password: str, snapshot: Any) -> None:
+        recovery = self.app_window.controller.recovery
+        chosen = CopyBrowser(
+            self.app_window,
+            snapshot,
+            tr("bk.browse_title", ts=format_ui_datetime(snapshot.created_at)),
+            lambda folder: recovery.list_folder(snapshot.snapshot_id, folder, password=password),
+        ).run()
+        if chosen:
+            self._restore(password, snapshot, paths=chosen)
 
     def _on_restore_other_folder(self, *_args: object) -> None:
         password = self._password_for(tr("rec.pw_restore_title"), may_create=False)
         if password is not None:
             self._restore(password, None)
 
-    def _restore(self, password: str, snapshot: Any) -> None:
+    def _restore(self, password: str, snapshot: Any, *, paths: list[str] | None = None) -> None:
         """Recupera de uma cópia (a mais recente, se nenhuma for indicada) para outra pasta."""
         chosen = choose_folder(self.app_window, tr("rec.restore_choose_title"))
         if not chosen:
@@ -963,14 +1233,15 @@ class RecoveryPage(Gtk.Box):
         recovery = self.app_window.controller.recovery
         target_filter = self.restore_filter_entry.get_text().strip()
 
-        def _work(_cancel_event: threading.Event, _on_progress: Any) -> None:
+        def _work(cancel_event: threading.Event, _on_progress: Any) -> None:
             source = snapshot or recovery.latest_snapshot(password=password)
             recovery.restore_files(
                 snapshot_id=source.snapshot_id,
-                paths=[target_filter] if target_filter else (source.paths or ["/"]),
+                paths=paths or ([target_filter] if target_filter else source.paths or ["/"]),
                 destination_dir=Path(chosen),
                 password=password,
                 overwrite_original=False,
+                cancel_event=cancel_event,
             )
 
         self._run(

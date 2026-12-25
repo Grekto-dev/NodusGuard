@@ -15,6 +15,7 @@ from unittest import mock
 
 from mintsec import restic_repo
 from mintsec.auth import CallerAuthorizer
+from mintsec.backup_plan import SourceSelection, literal_pattern
 from mintsec.config import ConfigStore
 from mintsec.contracts import load_manifests
 from mintsec.history import HistoryStore
@@ -23,11 +24,9 @@ from mintsec.pending import PendingStore
 from mintsec.restic_repo import (
     BackupError,
     DestinationUnavailable,
-    SourceSelection,
     SpaceLimitReached,
     WrongPassword,
     folder_size,
-    literal_pattern,
     space_allowance,
 )
 from mintsec.runner import CommandResult
@@ -51,8 +50,9 @@ class _Keyring:
         self.saved.pop(repo, None)
 
 
-@unittest.skipUnless(shutil.which("restic"), "restic não instalado")
-class BackupSpaceTests(unittest.TestCase):
+class BackupCase(unittest.TestCase):
+    """Serviço de cópias com uma pasta de documentos e um destino descartáveis."""
+
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -92,6 +92,9 @@ class BackupSpaceTests(unittest.TestCase):
     def _ids(self) -> list[str]:
         return [s.snapshot_id for s in self.svc.list_snapshots(password=PASSWORD)]
 
+
+@unittest.skipUnless(shutil.which("restic"), "restic não instalado")
+class BackupSpaceTests(BackupCase):
     def test_estimate_matches_what_is_written_and_repeats_cost_nothing(self) -> None:
         self._write("foto.jpg", mib=6)
         self._write("texto.txt", text="linha repetida\n" * 400_000)
@@ -139,14 +142,14 @@ class BackupSpaceTests(unittest.TestCase):
             for old in self.docs.glob("*.bin"):
                 old.unlink()
             self._write(name, mib=4)
-            with mock.patch.object(restic_repo.ResticRepository, "apply_retention"):
+            with mock.patch.object(restic_repo.ResticRepository, "expired", return_value=[]):
                 self.svc.backup_now(password=PASSWORD)
         ids = self._ids()
         self.assertEqual(len(ids), 3)
 
         self._write("quatro.bin", mib=4)
         self._limit(int(12.5 * MIB))
-        with mock.patch.object(restic_repo.ResticRepository, "apply_retention"):
+        with mock.patch.object(restic_repo.ResticRepository, "expired", return_value=[]):
             self.svc.backup_now(password=PASSWORD)
         self.assertEqual(self._ids()[:-1], ids[1:], "só a mais antiga foi apagada")
         self.assertLessEqual(folder_size(self.repo), 12.5 * MIB)
@@ -158,7 +161,7 @@ class BackupSpaceTests(unittest.TestCase):
         repo = self.svc._repository(PASSWORD)
         before = repo.used_bytes()
         with mock.patch.object(restic_repo, "_WATCH_SECONDS", 0.05), self.assertRaises(SpaceLimitReached):
-            repo.backup(SourceSelection([str(self.docs)]), allowance=20 * MIB, compress=True)
+            repo.backup(SourceSelection([str(self.docs)]), allowance=20 * MIB, compression="max")
         self.assertLess(repo.used_bytes() - before, 0.2 * MIB)
         self.assertEqual(repo.snapshots(), [])
 
@@ -176,7 +179,7 @@ class BackupSpaceTests(unittest.TestCase):
         other.write_text("não é do restic")
         self._write("c.bin", mib=3)
         self._limit(clean + 4 * MIB)
-        with mock.patch.object(restic_repo.ResticRepository, "apply_retention"):
+        with mock.patch.object(restic_repo.ResticRepository, "expired", return_value=[]):
             self.svc.backup_now(password=PASSWORD)
         self.assertFalse(partial.exists())
         self.assertTrue(other.exists())
@@ -203,7 +206,7 @@ class BackupSpaceTests(unittest.TestCase):
         repo = self.svc._repository(PASSWORD)
         threading.Timer(0.4, cancel.set).start()
         with mock.patch.object(restic_repo, "_WATCH_SECONDS", 0.05), self.assertRaises(BackupError):
-            repo.backup(SourceSelection([str(self.docs)]), allowance=None, compress=True, cancel_event=cancel)
+            repo.backup(SourceSelection([str(self.docs)]), allowance=None, compression="max", cancel_event=cancel)
         self.assertLess(folder_size(self.repo) - before, 0.2 * MIB)
 
     def test_unplugged_disk_never_receives_a_new_repository(self) -> None:
@@ -261,11 +264,11 @@ class BackupSpaceTests(unittest.TestCase):
         self._write("pequeno.txt", text="oi")
         self.svc.backup_now(password=PASSWORD)
         first, second = self._ids()
-        self.assertGreater(self.svc.delete_snapshot(first, password=PASSWORD), 4.5 * MIB)
+        self.assertGreater(self.svc.delete_snapshots([first], password=PASSWORD), 4.5 * MIB)
         self.assertEqual(self._ids(), [second])
         self.svc.configure(repo_type="append_only_remote")
         with self.assertRaises(BackupError):
-            self.svc.delete_snapshot(second, password=PASSWORD)
+            self.svc.delete_snapshots([second], password=PASSWORD)
 
     def test_restore_check_reads_only_a_small_sample(self) -> None:
         self._write("relatório [final] *.txt", text="conteúdo")
@@ -386,7 +389,7 @@ class BackupSpaceTests(unittest.TestCase):
     def test_copies_from_another_computer_are_untouched(self) -> None:
         self.svc.configure(retention="minimal")
         self.svc.init_repository(password=PASSWORD)
-        with self._as_host("notebook"), mock.patch.object(restic_repo.ResticRepository, "apply_retention"):
+        with self._as_host("notebook"), mock.patch.object(restic_repo.ResticRepository, "expired", return_value=[]):
             for index in range(3):
                 self._write("n.bin", mib=2)
                 self.svc.backup_now(password=PASSWORD)
@@ -466,7 +469,7 @@ class BackupSpaceTests(unittest.TestCase):
     def test_cancelling_while_making_room_stops_deleting(self) -> None:
         self.svc.configure(retention="long")
         self.svc.init_repository(password=PASSWORD)
-        with mock.patch.object(restic_repo.ResticRepository, "apply_retention"):
+        with mock.patch.object(restic_repo.ResticRepository, "expired", return_value=[]):
             for index in range(4):
                 self._write("a.bin", mib=2)
                 self.svc.backup_now(password=PASSWORD)

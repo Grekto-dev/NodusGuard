@@ -7,6 +7,7 @@ import os
 import random
 import re
 import shutil
+import stat
 import tempfile
 import threading
 from dataclasses import asdict, dataclass, replace
@@ -14,6 +15,24 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
+from mintsec.backup_plan import (
+    FILE_TYPES,
+    KEEP_PERIODS,
+    MAX_EXCLUDED,
+    MAX_ROOTS,
+    PLAN_DEFAULTS,
+    RETENTION_POLICIES,
+    SourceSelection,
+    UsageReport,
+    analyze_usage,
+    clean_pattern,
+    is_inside,
+    linked_folders_left_out,
+    literal_pattern,
+    mounts_inside,
+    on_battery,
+    recommended_limit_gb,
+)
 from mintsec.contracts import (
     ModuleManifest,
     ModuleState,
@@ -22,21 +41,27 @@ from mintsec.contracts import (
     read_json_safe,
     xdg_dir,
 )
-from mintsec.formatting import format_bytes, now_iso, parse_timestamp
+from mintsec.formatting import display_path, format_bytes, now_iso, parse_timestamp
 from mintsec.incident import IncidentManager, PreservedItem
 from mintsec.restic_repo import (
-    RETENTION_POLICIES,
+    PINNED_TAG,
+    UNKNOWN_BYTE,
     BackupCancelled,
     BackupError,
     DestinationUnavailable,
     ResticRepository,
-    SourceSelection,
     SpaceEstimate,
     SpaceLimitReached,
     WrongPassword,
+    disk_reserve,
+    folder_size,
+    identity,
+    is_pinned,
     is_remote,
-    literal_pattern,
+    last_line,
+    name_tag,
     public_name,
+    snapshot_name,
     space_allowance,
 )
 from mintsec.runner import SubprocessRunner
@@ -45,9 +70,10 @@ from mintsec.services.base import ModuleService
 from mintsec.user_dirs import user_dirs
 
 VALID_REPO_TYPES = {"local", "removable_offline", "append_only_remote"}
-DEFAULT_LIMIT_GB = 20
+_MAX_NAME_LENGTH = 60
 _SAMPLE_FILES = 20
 _SAMPLE_FILE_BYTES = 5 * 1024**2
+_MAX_INCLUDE_BYTES = 500_000  # o sistema limita o tamanho de uma linha de comando
 _SNAPSHOT_ID_RE = re.compile(r"^[0-9a-fA-F]{6,64}$")
 
 
@@ -59,8 +85,15 @@ def _validate_repo_path(repo_path: str) -> str:
 
 
 def _validate_source_path(raw: Any) -> str:
+    path = _validate_item_path(raw)
+    if "\n" in path:
+        raise ValueError(f"Pasta inválida para as cópias: {raw}")
+    return path
+
+
+def _validate_item_path(raw: Any) -> str:
     path = str(raw)
-    if not path.startswith("/") or "\0" in path or "\n" in path or ".." in Path(path).parts:
+    if not path.startswith("/") or "\0" in path or ".." in Path(path).parts:
         raise ValueError(f"Pasta inválida para as cópias: {raw}")
     return path
 
@@ -87,6 +120,60 @@ def _validate_snapshot_id(snapshot_id: str) -> str:
     return clean
 
 
+def _as_restic_shows(name: str) -> str:
+    return re.sub(r"[\udc80-\udcff]", UNKNOWN_BYTE, name)
+
+
+def _came_back(stage: Path, path: str) -> bool:
+    """O item pedido está entre os restaurados em ``stage``?"""
+    current = stage
+    for name in Path(path).parts[1:]:
+        if UNKNOWN_BYTE in name and current.is_dir():
+            name = next((entry for entry in os.listdir(current) if _as_restic_shows(entry) == name), name)
+        current = current / name
+    return os.path.lexists(current)
+
+
+def _include_batches(paths: list[str]) -> list[list[str]]:
+    """Argumentos ``--include`` divididos em chamadas que cabem na linha de comando."""
+    batches: list[list[str]] = [[]]
+    size = 0
+    for path in paths:
+        # "?" casa com um byte qualquer, inclusive o que não é UTF-8
+        pattern = literal_pattern(path).replace(UNKNOWN_BYTE, "?")
+        size += len(os.fsencode(pattern)) + len("--include") + 2
+        if size > _MAX_INCLUDE_BYTES and batches[-1]:
+            batches.append([])
+            size = 0
+        batches[-1] += ["--include", pattern]
+    return batches
+
+
+def _move_into(source: Path, target: Path) -> None:
+    """Move o conteúdo de ``source`` para ``target``, juntando as pastas que já existirem."""
+    for entry in list(os.scandir(source)):
+        final = target / entry.name
+        is_dir = entry.is_dir(follow_symlinks=False)
+        if not is_dir:
+            os.replace(entry.path, final)
+            continue
+        mode = stat.S_IMODE(entry.stat(follow_symlinks=False).st_mode)
+        os.chmod(entry.path, mode | 0o700)  # mover uma pasta exige poder escrever nela
+        if final.is_dir() and not final.is_symlink():
+            _move_into(Path(entry.path), final)
+        else:
+            os.rename(entry.path, final)
+            os.chmod(final, mode)
+
+
+def _remove_tree(folder: Path) -> None:
+    for root, dirs, _files in os.walk(folder):
+        for name in dirs:
+            if not os.path.islink(os.path.join(root, name)):
+                os.chmod(os.path.join(root, name), 0o700)
+    shutil.rmtree(folder, ignore_errors=True)
+
+
 @dataclass
 class TimeshiftSnapshot:
     """Ponto de restauração do sistema identificado no Timeshift."""
@@ -111,6 +198,8 @@ class ResticSnapshot:
     paths: list[str]
     hostname: str = ""
     ours: bool = True  # feita pelo NodusGuard neste computador
+    name: str = ""
+    pinned: bool = False  # só sai se o usuário a soltar e apagar
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -156,12 +245,9 @@ class RecoveryService(ModuleService):
             "repo_path": "",
             "repo_type": "removable_offline",
             "initialized": False,
-            "include_paths": [],
-            "schedule_days": 7,
-            "limit_gb": DEFAULT_LIMIT_GB,  # 0 = sem limite além do espaço livre
-            "retention": "balanced",
-            "skip_rebuildable": True,
-            "max_file_mb": 0,
+            "mode": "recommended",  # "manual" assim que o usuário muda uma opção
+            "saved_manual": None,  # escolhas manuais guardadas enquanto o modo recomendado vale
+            **PLAN_DEFAULTS,
             "password_saved": False,
             "writing": False,  # verdadeiro só durante uma cópia; se sobrar, ela foi interrompida
             "source_mounts": {},  # pasta -> ponto de montagem, na última cópia completa
@@ -172,8 +258,14 @@ class RecoveryService(ModuleService):
             "last_restore_test_result": None,
         }
         saved = read_json_safe(self.state_path, default={})
+        if not isinstance(saved, dict):
+            saved = {}
+        if saved and "mode" not in saved:
+            # Até a 0.4.0 não havia modos, e a cópia entrava em outros discos dentro das pastas
+            chose = any(saved.get(key, value) != value for key, value in PLAN_DEFAULTS.items())
+            saved = {"mode": "manual" if chose else "recommended", "cross_mounts": True, **saved}
         # Estados gravados por versões anteriores não têm todas as opções
-        return {**defaults, **(saved if isinstance(saved, dict) else {})}
+        return {**defaults, **saved}
 
     def _save_state(self, data: dict[str, Any]) -> None:
         atomic_write_json(self.state_path, data, mode=0o600)
@@ -184,6 +276,12 @@ class RecoveryService(ModuleService):
             state = {**self._load_state(), **changes}
             self._save_state(state)
             return state
+
+    def _update_repo_state(self, repo_path: str, **changes: Any) -> None:
+        """Grava o resultado de uma operação só se o destino ainda for o mesmo do início dela."""
+        with self._state_lock:
+            if self._load_state()["repo_path"] == repo_path:
+                self._update_state(**changes)
 
     def _inspect_timeshift(self) -> dict[str, Any]:
         ts_info = self.package_inspector.inspect_package("timeshift", binaries=["timeshift"])
@@ -345,17 +443,12 @@ class RecoveryService(ModuleService):
             if rtype not in VALID_REPO_TYPES:
                 raise ValueError(f"Tipo de destino inválido: {rtype}")
             state_data["repo_type"] = rtype
-        if "include_paths" in options:
-            state_data["include_paths"] = [_validate_source_path(p) for p in options["include_paths"]]
-        for key, minimum in (("schedule_days", 1), ("limit_gb", 0), ("max_file_mb", 0)):
-            if key in options:
-                state_data[key] = max(minimum, int(options[key]))
-        if "skip_rebuildable" in options:
-            state_data["skip_rebuildable"] = bool(options["skip_rebuildable"])
-        if "retention" in options:
-            if options["retention"] not in RETENTION_POLICIES:
-                raise ValueError(f"Política de cópias inválida: {options['retention']}")
-            state_data["retention"] = options["retention"]
+        plan = self._validated_plan(options)
+        if plan:
+            if state_data["mode"] == "recommended":
+                state_data.update(state_data["saved_manual"] or {})  # voltar ao manual não perde o que já foi escolhido
+            state_data.update(plan, mode="manual")
+            state_data["source_mounts"] = self._mounts_still_chosen(state_data)
         if state_data["repo_path"] != before["repo_path"]:
             # Outro destino é outro repositório: nada do anterior vale para ele
             if before.get("password_saved"):
@@ -380,6 +473,99 @@ class RecoveryService(ModuleService):
             reversible=True,
         )
         return self.query_status()
+
+    @staticmethod
+    def _validated_plan(options: dict[str, Any]) -> dict[str, Any]:
+        """Confere as opções de personalização recebidas e as devolve prontas para gravar."""
+        plan = {key: options[key] for key in PLAN_DEFAULTS if key in options}
+        for key, limit, validate in (
+            ("include_paths", MAX_ROOTS, _validate_source_path),
+            ("exclude_paths", MAX_EXCLUDED, _validate_item_path),
+        ):
+            if key in plan:
+                plan[key] = list(dict.fromkeys(validate(p) for p in plan[key]))
+                if len(plan[key]) > limit:
+                    raise ValueError(f"Itens demais ({len(plan[key])}): escolha pastas inteiras, até {limit}.")
+        for key, minimum, maximum in (
+            ("schedule_days", 1, 365),
+            ("limit_gb", 0, 1_000_000),
+            ("reserve_gb", 0, 1_000_000),
+            ("max_file_mb", 0, 1_000_000_000),
+        ):
+            if key in plan:
+                plan[key] = min(maximum, max(minimum, int(plan[key])))
+        for key in ("skip_rebuildable", "skip_hidden", "cross_mounts", "skip_on_battery"):
+            if key in plan:
+                plan[key] = bool(plan[key])
+        if "exclude_patterns" in plan:
+            plan["exclude_patterns"] = list(dict.fromkeys(clean_pattern(p) for p in plan["exclude_patterns"]))
+        if "exclude_types" in plan:
+            plan["exclude_types"] = [name for name in FILE_TYPES if name in plan["exclude_types"]]
+        for key, allowed in (
+            ("retention", (*RETENTION_POLICIES, "custom")),
+            ("when_full", ("delete_oldest", "stop")),
+            ("compression", ("max", "auto", "off")),
+        ):
+            if key in plan and plan[key] not in allowed:
+                raise ValueError(f"Política de cópias inválida: {plan[key]}")
+        if "keep" in plan:
+            plan["keep"] = {period: min(999, max(0, int(plan["keep"].get(period, 0)))) for period in KEEP_PERIODS}
+            if not any(plan["keep"].values()):
+                raise ValueError("Mantenha pelo menos uma cópia.")
+        return plan
+
+    def use_recommended(self, *, cancel_event: threading.Event | None = None) -> None:
+        """Aplica as opções recomendadas para os arquivos e o destino deste computador."""
+        state = self._load_state()
+        selection = SourceSelection(paths=[os.path.realpath(p) for p in self.default_sources()], cross_mounts=False)
+        usage = analyze_usage(selection, cancel_event=cancel_event)
+        if usage is None:
+            raise BackupCancelled("Cálculo cancelado.")
+        used, usable = self._destination_space()
+        already_stored = used if state["last_complete_id"] else used + usage.total_bytes
+        limit = recommended_limit_gb(usage.total_bytes, usable, needed_bytes=int(already_stored * 1.1))
+        with self._state_lock:
+            state = self._load_state()  # o cálculo demora, e as opções podem ter mudado
+            changes: dict[str, Any] = {**PLAN_DEFAULTS, "limit_gb": limit, "mode": "recommended"}
+            if state["mode"] == "manual":
+                changes["saved_manual"] = {key: state[key] for key in PLAN_DEFAULTS}
+            changes["source_mounts"] = self._mounts_still_chosen({**state, **changes})
+            self._update_state(**changes)
+        self._record_mode("Opções recomendadas aplicadas às cópias.")
+
+    def use_manual(self) -> None:
+        """Volta às últimas escolhas manuais ou, se não houver, parte das opções em uso."""
+        if self._load_state()["mode"] == "manual":
+            return
+        self._update_state(mode="manual", **(self._load_state()["saved_manual"] or {}))
+        self._update_state(source_mounts=self._mounts_still_chosen(self._load_state()))
+        self._record_mode("Opções de cópia definidas pelo usuário.")
+
+    def _mounts_still_chosen(self, state: dict[str, Any]) -> dict[str, str]:
+        """Pastas da última cópia completa que continuam escolhidas; as demais podem sumir sem aviso."""
+        chosen = state["include_paths"] or self.default_sources()
+        roots = [*chosen, *(os.path.realpath(path) for path in chosen)]
+        return {
+            path: mount for path, mount in state["source_mounts"].items() if any(is_inside(path, root) for root in roots)
+        }
+
+    def _record_mode(self, reason: str) -> None:
+        self.record_event(
+            action="Política de cópias atualizada", reason=reason, confirmation_state="confirmed", actor="user"
+        )
+
+    def _destination_space(self) -> tuple[int, int | None]:
+        """Espaço que as cópias já ocupam e quanto poderiam ocupar ao todo; None se não der para saber."""
+        state = self._load_state()
+        repo = str(state["repo_path"])
+        if not repo or is_remote(repo):
+            return int((state["last_backup_stats"] or {}).get("used_bytes") or 0), None
+        folder = Path(repo)
+        while not folder.is_dir() and folder != folder.parent:
+            folder = folder.parent
+        disk = shutil.disk_usage(folder)
+        used = folder_size(Path(repo)) if self.is_destination_ready() else 0
+        return used, max(0, disk.free - disk_reserve(disk.total)) + used
 
     def enable(self, **options: Any) -> ModuleStatus:
         if options:
@@ -426,7 +612,15 @@ class RecoveryService(ModuleService):
             repo=state_data["repo_path"],
             password=password,
             append_only=not self._can_delete(),
+            reserve_bytes=int(state_data["reserve_gb"]) * 1024**3,
+            limit_bytes=self._limit_bytes(),
         )
+
+    def _open(self, password: str) -> tuple[ResticRepository, str | None]:
+        """Repositório aberto e a compressão a usar nele; a versão 1 do formato não comprime."""
+        repo = self._repository(password)
+        version = repo.open()
+        return repo, self._load_state()["compression"] if version >= 2 else None
 
     # --- Origem, espaço e senha ---
 
@@ -442,9 +636,14 @@ class RecoveryService(ModuleService):
         """Pastas que deveriam entrar na cópia, mas sumiram ou estão num disco desconectado."""
         state = self._load_state()
         mounts = state["source_mounts"]
-        expected = state["include_paths"] or list(dict.fromkeys([*self.default_sources(), *mounts]))
+        chosen = [*state["include_paths"], *(os.path.realpath(path) for path in state["include_paths"])]
+        excluded = state["exclude_paths"]
         missing = []
-        for path in expected:
+        for path in dict.fromkeys([*(state["include_paths"] or self.default_sources()), *mounts]):
+            if mounts.get(path) == path and path not in chosen and (
+                not state["cross_mounts"] or any(is_inside(path, gone) for gone in excluded)
+            ):
+                continue  # disco dentro de uma pasta escolhida, que o usuário deixou de fora
             if not os.path.exists(path):
                 missing.append(path)
             elif path in mounts and mounts[path] != _mount_point(path) and _is_empty_dir(path):
@@ -458,13 +657,35 @@ class RecoveryService(ModuleService):
         paths = list(dict.fromkeys(os.path.realpath(p) for p in self.source_paths() if p not in missing))
         if not paths:
             raise BackupError("Nenhuma das pastas escolhidas para a cópia existe.")
+        # Copiar o próprio repositório o faria crescer a cada cópia
+        excluded = [] if is_remote(state["repo_path"]) else [os.path.realpath(state["repo_path"])]
+        for path in state["exclude_paths"]:
+            folder, name = os.path.split(path)
+            real = os.path.join(os.path.realpath(folder), name)
+            # A mesma pasta pode estar desmarcada no disco e marcada pelo link: o que foi marcado vale
+            if not any(is_inside(root, real) for root in paths):
+                excluded.append(real)
         return SourceSelection(
             paths=paths,
             skip_rebuildable=bool(state["skip_rebuildable"]),
             max_file_bytes=int(state["max_file_mb"] or 0) * 1024**2,
-            # Copiar o próprio repositório o faria crescer a cada cópia
-            excluded=[] if is_remote(state["repo_path"]) else [os.path.realpath(state["repo_path"])],
+            excluded=[path for path in excluded if any(is_inside(path, root) for root in paths)],
+            file_types=list(state["exclude_types"]),
+            patterns=list(state["exclude_patterns"]),
+            skip_hidden=bool(state["skip_hidden"]),
+            cross_mounts=bool(state["cross_mounts"]),
         )
+
+    def analyze_sources(self, *, cancel_event: threading.Event | None = None) -> UsageReport:
+        """Mostra o que mais ocupa espaço entre os itens escolhidos, sem abrir o destino."""
+        report = analyze_usage(self._selection(), cancel_event=cancel_event)
+        if report is None:
+            raise BackupCancelled("Cálculo cancelado.")
+        return report
+
+    def _keep_counts(self) -> dict[str, int]:
+        state = self._load_state()
+        return state["keep"] if state["retention"] == "custom" else RETENTION_POLICIES[state["retention"]]
 
     def _limit_bytes(self) -> int | None:
         limit = int(self._load_state().get("limit_gb") or 0)
@@ -507,7 +728,7 @@ class RecoveryService(ModuleService):
         if repo.is_prepared():
             try:
                 repo.open()
-                self._update_state(initialized=True)
+                self._update_repo_state(repo.repo, initialized=True)
                 return
             except WrongPassword:
                 raise
@@ -522,7 +743,7 @@ class RecoveryService(ModuleService):
         """Prepara o destino escolhido para receber cópias cifradas."""
         repo = self._repository(password)
         repo.create()
-        self._update_state(initialized=True)
+        self._update_repo_state(repo.repo, initialized=True)
         self.record_event(
             action="Repositório restic inicializado",
             reason=f"Destino {public_name(repo.repo)} preparado com cifra.",
@@ -533,10 +754,9 @@ class RecoveryService(ModuleService):
 
     def estimate_backup(self, *, password: str, cancel_event: threading.Event | None = None) -> dict[str, Any]:
         """Calcula quanto a próxima cópia ocuparia, sem gravar nada."""
-        repo = self._repository(password)
-        compress = repo.open() >= 2
+        repo, compression = self._open(password)
         return repo.estimate(
-            self._selection(), limit=self._limit_bytes(), compress=compress, cancel_event=cancel_event
+            self._selection(), limit=self._limit_bytes(), compression=compression, cancel_event=cancel_event
         ).to_dict()
 
     # --- Cópia ---
@@ -551,6 +771,7 @@ class RecoveryService(ModuleService):
             and self.is_backup_overdue(state)
             and self.runner.which("restic") is not None
             and self.is_destination_ready()
+            and not (state["skip_on_battery"] and on_battery())
         )
 
     def _make_room(
@@ -561,9 +782,9 @@ class RecoveryService(ModuleService):
         *,
         cancel_event: threading.Event | None,
     ) -> None:
-        """Apaga cópias antigas deste computador até a nova caber.
+        """Apaga cópias antigas deste computador até a nova caber, se o usuário permitir.
 
-        A mais recente e a última completa são sempre mantidas.
+        A mais recente, a última completa e as fixadas são sempre mantidas.
         """
         # Restos de uma cópia interrompida saem antes de qualquer versão antiga do usuário
         repo.discard_unfinished()
@@ -571,11 +792,15 @@ class RecoveryService(ModuleService):
         if estimate.fits:
             return
         everything = [str(item["id"]) for item in repo.snapshots()]
-        ours = [str(item["id"]) for item in repo.snapshots(only_ours=True)] if self._can_delete() else []
-        removable = [i for i in ours[:-1] if i != self._load_state()["last_complete_id"]]
+        state = self._load_state()
+        may_delete = self._can_delete() and state["when_full"] == "delete_oldest"
+        ours = repo.snapshots(only_ours=True) if may_delete else []
+        removable = [str(s["id"]) for s in ours[:-1] if identity(s) != state["last_complete_id"] and not is_pinned(s)]
         if removable:
-            # Só apaga histórico se, sem ele, a cópia nova couber
-            minimum = repo.bytes_needed_by(*(i for i in everything if i not in removable))
+            # Só apaga histórico se, sem ele, a cópia nova couber. O restic soma só o conteúdo; índices e
+            # blocos do disco também ocupam, e com arquivos pequenos a diferença passa de 20%
+            overhead = max(1.0, estimate.used_bytes / max(1, repo.bytes_needed_by())) * 1.03
+            minimum = int(repo.bytes_needed_by(*(i for i in everything if i not in removable)) * overhead)
             freed = max(0, estimate.used_bytes - minimum)
             free = None if estimate.free_bytes is None else estimate.free_bytes + freed
             if not replace(estimate, used_bytes=minimum, free_bytes=free).fits:
@@ -614,8 +839,8 @@ class RecoveryService(ModuleService):
         if not self._backup_lock.acquire(blocking=False):
             raise BackupError("Já há uma cópia em andamento.")
         try:
-            repo = self._repository(password)
-            compress = repo.open() >= 2
+            repo, compression = self._open(password)
+            selected_repo = repo.repo
             if self._load_state()["writing"]:
                 repo.discard_unfinished()  # o aplicativo foi fechado no meio da cópia anterior
             limit = self._limit_bytes()
@@ -623,18 +848,18 @@ class RecoveryService(ModuleService):
             sources = self._selection()
 
             def _estimate() -> SpaceEstimate:
-                return repo.estimate(sources, limit=limit, compress=compress, cancel_event=cancel_event)
+                return repo.estimate(sources, limit=limit, compression=compression, cancel_event=cancel_event)
 
             estimate = _estimate()
             if estimate.files == 0:
                 raise BackupError("Não há arquivos para copiar nas pastas escolhidas.")
             if not estimate.fits:
                 self._make_room(repo, estimate, _estimate, cancel_event=cancel_event)
-            self._update_state(writing=True)
+            self._update_repo_state(selected_repo, writing=True)
             summary = repo.backup(
                 sources,
                 allowance=space_allowance(repo.used_bytes(), repo.free_bytes(), limit),
-                compress=compress,
+                compression=compression,
                 on_progress=on_progress,
                 cancel_event=cancel_event,
                 background=initiated_by == "schedule",
@@ -642,14 +867,23 @@ class RecoveryService(ModuleService):
             completed_at = now_iso()
             partial = bool(summary["partial"] or missing)
             # A cópia já existe: falhar ao apagar as antigas não pode fazê-la parecer perdida
-            self._update_state(last_backup_at=completed_at, initialized=True, writing=False)
+            self._update_repo_state(selected_repo, last_backup_at=completed_at, initialized=True, writing=False)
             if not partial:
                 mounts = {p: _mount_point(p) for p in self.source_paths()}
-                self._update_state(last_complete_id=str(summary["snapshot_id"]), source_mounts=mounts)
-            state = self._load_state()
-            if self._can_delete():
-                # Cópias incompletas em sequência não podem expulsar a última que tem tudo
-                repo.apply_retention(state["retention"], keep={str(state["last_complete_id"])})
+                if sources.cross_mounts:
+                    mounts |= {p: p for p in mounts_inside(sources.paths, sources.excluded)}
+                self._update_repo_state(
+                    selected_repo, last_complete_id=str(summary["snapshot_id"]), source_mounts=mounts
+                )
+            cleanup_error = None
+            if not repo.append_only:
+                # Cópias incompletas em sequência não podem expulsar a última que tem tudo, e um relógio
+                # que esteve adiantado não pode fazer a cópia nova parecer velha
+                keep = {str(self._load_state()["last_complete_id"]), str(summary["snapshot_id"])}
+                try:
+                    repo.delete(*repo.expired(self._keep_counts(), keep=keep))
+                except BackupError as exc:
+                    cleanup_error = str(exc)
             stats = {
                 "added_bytes": estimate.added_bytes,
                 "used_bytes": repo.used_bytes(),
@@ -658,6 +892,9 @@ class RecoveryService(ModuleService):
                 "snapshots": len(repo.snapshots(only_ours=True)),
                 "partial": partial,
                 "missing": missing,
+                "other_disks": [] if sources.cross_mounts else mounts_inside(sources.paths, sources.excluded),
+                "links_only": linked_folders_left_out(sources.paths),
+                "cleanup_error": cleanup_error,
             }
         except Exception as exc:
             self.record_event(
@@ -667,34 +904,82 @@ class RecoveryService(ModuleService):
         finally:
             self._backup_lock.release()
 
-        self._update_state(last_backup_stats=stats)
+        self._update_repo_state(selected_repo, last_backup_stats=stats)
         if missing:
-            reason = f"Pastas não encontradas: {', '.join(missing)}"
+            reason = f"Pastas não encontradas: {', '.join(map(display_path, missing))}"
         elif partial:
             reason = "Alguns arquivos não puderam ser lidos e ficaram fora da cópia."
+        elif stats["other_disks"]:
+            reason = f"Outros discos ficaram de fora: {', '.join(map(display_path, stats['other_disks']))}"
         else:
-            reason = f"Arquivos salvos em {public_name(repo.repo)}."
+            reason = f"Arquivos salvos em {public_name(display_path(repo.repo))}."
         self.record_event(
             action="Cópia pessoal concluída",
             reason=reason,
             confirmation_state="incomplete" if partial else "confirmed",
             actor=actor,
-            evidence=f"Incluídos: {', '.join(sources.paths)}",
+            evidence=f"Incluídos: {', '.join(map(display_path, sources.paths))}",
             details=stats,
         )
         return {"ok": True, "completed_at": completed_at, **stats}
 
-    def delete_snapshot(self, snapshot_id: str, *, password: str) -> int:
-        """Apaga uma cópia e devolve quantos bytes foram liberados."""
-        clean_id = _validate_snapshot_id(snapshot_id)
-        if clean_id == "latest":
-            raise ValueError("Indique qual cópia apagar.")
+    def _require_delete(self) -> None:
         if not self._can_delete():
-            raise BackupError("Este destino só aceita acréscimos: as cópias não podem ser apagadas daqui.")
+            raise BackupError("Este destino só aceita acréscimos: as cópias não podem ser alteradas daqui.")
+
+    def space_freed_by(self, snapshot_ids: list[str], *, password: str) -> int:
+        """Quanto apagar estas cópias liberaria: só o que nenhuma outra usa."""
         repo = self._repository(password)
         repo.open()
+        others = [str(s["id"]) for s in repo.snapshots() if s["id"] not in snapshot_ids]
+        return max(0, repo.bytes_needed_by() - (repo.bytes_needed_by(*others) if others else 0))
+
+    def copy_sizes(
+        self,
+        *,
+        password: str,
+        cancel_event: threading.Event | None = None,
+        on_progress: Callable[[float], None] | None = None,
+    ) -> dict[str, int]:
+        """Espaço que cada cópia ocupa sozinha."""
+        repo = self._repository(password)
+        repo.open()
+        ids = [str(s["id"]) for s in repo.snapshots()]
+        total = repo.bytes_needed_by()
+        sizes: dict[str, int] = {}
+        for index, snapshot_id in enumerate(ids):
+            if cancel_event is not None and cancel_event.is_set():
+                raise BackupCancelled("Cálculo cancelado.")
+            others = [other for other in ids if other != snapshot_id]
+            sizes[snapshot_id] = max(0, total - (repo.bytes_needed_by(*others) if others else 0))
+            if on_progress is not None:
+                on_progress((index + 1) / len(ids))
+        return sizes
+
+    def delete_snapshots(self, snapshot_ids: list[str], *, password: str) -> int:
+        """Apaga as cópias indicadas e devolve quantos bytes foram liberados."""
+        ids = [_validate_snapshot_id(i) for i in snapshot_ids]
+        if not ids or "latest" in ids:
+            raise ValueError("Indique qual cópia apagar.")
+        self._require_delete()
+        repo = self._repository(password)
+        repo.open()
+        if any(is_pinned(s) and str(s["id"]).startswith(tuple(ids)) for s in repo.snapshots()):
+            raise BackupError("Há uma cópia fixada entre as escolhidas. Solte-a antes de apagar.")
         before = repo.used_bytes()
-        repo.delete(clean_id)
+        repo.delete(*ids)
+        freed = self._after_cleanup(repo, before)
+        self.record_event(
+            action="Cópia apagada",
+            reason=f"{format_bytes(freed)} liberados no destino.",
+            confirmation_state="confirmed",
+            actor="user",
+            evidence=f"Instantâneo {', '.join(i[:8] for i in ids)}",
+        )
+        return freed
+
+    def _after_cleanup(self, repo: ResticRepository, before: int) -> int:
+        """Atualiza os números mostrados e devolve quanto espaço voltou."""
         used = repo.used_bytes()
         remaining = repo.snapshots(only_ours=True)
         stats = dict(self._load_state().get("last_backup_stats") or {})
@@ -702,14 +987,61 @@ class RecoveryService(ModuleService):
             last_backup_stats={**stats, "used_bytes": used, "snapshots": len(remaining)},
             last_backup_at=str(remaining[-1]["time"]) if remaining else None,
         )
-        self.record_event(
-            action="Cópia apagada",
-            reason=f"{format_bytes(max(0, before - used))} liberados no destino.",
-            confirmation_state="confirmed",
-            actor="user",
-            evidence=f"Instantâneo {clean_id[:8]}",
-        )
         return max(0, before - used)
+
+    def expired_snapshots(self, *, password: str) -> list[str]:
+        """Cópias que a regra atual de cópias antigas já dispensa."""
+        self._require_delete()
+        repo = self._repository(password)
+        repo.open()
+        ours = repo.snapshots(only_ours=True)
+        latest = {identity(ours[-1])} if ours else set()
+        return repo.expired(self._keep_counts(), keep={str(self._load_state()["last_complete_id"]), *latest})
+
+    def optimize(self, *, password: str) -> int:
+        """Reorganiza o destino para devolver espaço sem uso; nenhuma cópia é apagada."""
+        self._require_delete()
+        if not self._backup_lock.acquire(blocking=False):
+            raise BackupError("Já há uma cópia em andamento.")
+        try:
+            repo = self._repository(password)
+            repo.open()
+            before = repo.used_bytes()
+            repo.discard_unfinished()
+            return self._after_cleanup(repo, before)
+        finally:
+            self._backup_lock.release()
+
+    def label_snapshot(
+        self, snapshot_id: str, *, password: str, name: str | None = None, pinned: bool | None = None
+    ) -> str:
+        """Dá nome a uma cópia ou a fixa, para que nenhuma limpeza a apague. Devolve o novo identificador."""
+        clean_id = _validate_snapshot_id(snapshot_id)
+        self._require_delete()
+        repo = self._repository(password)
+        repo.open()
+        snapshot = next((s for s in repo.snapshots() if s["id"] == clean_id), None)
+        if snapshot is None:
+            raise BackupError("Esta cópia não existe mais no destino.")
+        add: list[str] = []
+        remove: list[str] = []
+        if name is not None:
+            clean = " ".join(name.split())
+            if len(clean) > _MAX_NAME_LENGTH or not clean.isprintable():
+                raise ValueError(f"Use um nome simples, com até {_MAX_NAME_LENGTH} caracteres.")
+            current = snapshot_name(snapshot)
+            if current != clean:
+                remove += [name_tag(current)] if current else []
+                add += [name_tag(clean)] if clean else []
+        if pinned is not None and pinned != is_pinned(snapshot):
+            (add if pinned else remove).append(PINNED_TAG)
+        if not add and not remove:
+            return clean_id
+        return repo.retag(clean_id, add=add, remove=remove)
+
+    def list_folder(self, snapshot_id: str, folder: str, *, password: str) -> list[dict[str, Any]]:
+        """Itens guardados numa pasta de uma cópia."""
+        return self._repository(password).list_folder(_validate_snapshot_id(snapshot_id), folder)
 
     def list_snapshots(self, *, password: str) -> list[ResticSnapshot]:
         """Lista as cópias do destino, da mais antiga para a mais nova."""
@@ -723,6 +1055,8 @@ class RecoveryService(ModuleService):
                 paths=list(item.get("paths") or []),
                 hostname=str(item.get("hostname", "")),
                 ours=item["id"] in ours,
+                name=snapshot_name(item),
+                pinned=is_pinned(item),
             )
             for item in repo.snapshots()
         ]
@@ -761,7 +1095,7 @@ class RecoveryService(ModuleService):
         repo.open()
         check_res = repo.run("check", timeout=3600.0)
         if check_res.returncode != 0:
-            result = f"Falha na verificação: {check_res.stderr.strip()}"
+            result = f"Falha na verificação: {last_line(check_res.stderr)}"
             self._update_state(last_restore_test_at=now_iso(), last_restore_test_result=result)
             raise BackupError(result)
 
@@ -772,7 +1106,7 @@ class RecoveryService(ModuleService):
             small = [
                 path
                 for path, size in self._snapshot_files(latest.snapshot_id, password=password)
-                if 0 < size <= _SAMPLE_FILE_BYTES
+                if 0 < size <= _SAMPLE_FILE_BYTES and UNKNOWN_BYTE not in path
             ]
             sample = random.sample(small, min(_SAMPLE_FILES, len(small)))
         if not sample:
@@ -827,6 +1161,7 @@ class RecoveryService(ModuleService):
         app_paused_or_stopped: bool = False,
         caller_uid: int | None = None,
         simulate_interrupt: bool = False,
+        cancel_event: threading.Event | None = None,
     ) -> dict[str, Any]:
         """Restaura arquivos em outra pasta ou sobrescreve originais após preservar fora de $HOME."""
         if not paths:
@@ -834,19 +1169,32 @@ class RecoveryService(ModuleService):
         clean_snap_id = _validate_snapshot_id(snapshot_id)
         for item_path in paths:
             raw_p = str(item_path)
-            if not raw_p or "\r" in raw_p or "\n" in raw_p or "\0" in raw_p or ".." in Path(raw_p).parts:
+            if not raw_p or "\0" in raw_p or ".." in Path(raw_p).parts:
                 raise ValueError(f"Caminho inválido para restauração: {item_path}")
         repo = self._repository(password)
-        includes = [arg for item_path in paths for arg in ("--include", literal_pattern(str(item_path)))]
+        batches = _include_batches([str(path) for path in paths])
 
         if not overwrite_original:
             if destination_dir is None:
                 raise ValueError("Informe a pasta de destino para restauração separada.")
             dest = Path(destination_dir)
             dest.mkdir(parents=True, exist_ok=True)
-            res = repo.run("restore", clean_snap_id, "--target", str(dest), *includes)
-            if res.returncode != 0:
-                raise RuntimeError(f"Falha ao restaurar arquivos: {res.stderr.strip()}")
+            # Um arquivo interrompido no meio já tem o tamanho final: só vai para o lugar o que terminou
+            stage = Path(tempfile.mkdtemp(prefix="recuperacao-incompleta-", dir=dest))
+            try:
+                for includes in batches:
+                    res = repo.run("restore", clean_snap_id, "--target", str(stage), *includes, cancel_event=cancel_event)
+                    if res.cancelled:
+                        raise BackupCancelled("Recuperação cancelada. Nada foi alterado na pasta de destino.")
+                    if res.returncode != 0:
+                        raise BackupError(f"Falha ao restaurar arquivos: {last_line(res.stderr)}")
+                missing = [str(path) for path in paths if not _came_back(stage, str(path))]
+                _move_into(stage, dest)
+            finally:
+                _remove_tree(stage)
+            if missing:
+                shown = ", ".join(map(display_path, missing[:3]))
+                raise BackupError(f"Itens que não estão na cópia e não voltaram ({len(missing)} de {len(paths)}): {shown}")
             self.record_event(
                 action="Arquivos restaurados em pasta separada",
                 reason=f"Destino escolhido: {dest}",
@@ -874,9 +1222,10 @@ class RecoveryService(ModuleService):
 
         preserved_items: list[PreservedItem] = []
         with tempfile.TemporaryDirectory(prefix="mintsec-stage-") as stage_dir:
-            res = repo.run("restore", clean_snap_id, "--target", stage_dir, *includes)
-            if res.returncode != 0:
-                raise RuntimeError(f"Falha ao preparar versão restaurada: {res.stderr.strip()}")
+            for includes in batches:
+                res = repo.run("restore", clean_snap_id, "--target", stage_dir, *includes)
+                if res.returncode != 0:
+                    raise RuntimeError(f"Falha ao preparar versão restaurada: {res.stderr.strip()}")
 
             stage_root = Path(stage_dir)
             stage_root_res = stage_root.resolve()

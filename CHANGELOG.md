@@ -5,6 +5,33 @@ All notable changes to **NodusGuard** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1] - 2026-12-25
+
+### Added
+- **Recommended and Manual Backup Modes** (Recovery → Customize backups). Recommended covers documents, desktop, and pictures, with a space limit suited to your files and disk. Changing any option switches to Manual, and your manual choices are kept if you go back and forth.
+- **Choose exactly what to copy**:
+  - A tree of folders and files with check boxes and folder sizes, including other disks.
+  - Quick selection for documents, pictures, videos, SSH and GPG keys, email, browser profiles, and program settings.
+  - Leave items out by file type, name, size, or hidden status, and choose whether to include other disks.
+  - **What takes up space** lists the largest folders, files, and types, and lets you leave them out from there.
+- **More control over space**: any limit, free space to keep on the disk, custom numbers of daily, weekly, monthly, and yearly copies, compression level, and whether to delete old copies or stop when space runs out.
+- **Saved copies**: open a copy and recover only the items you want, name or pin copies, see how much space each one uses alone, delete several at once, clean up by the current rule, and reclaim unused space. The space to be freed is shown before you confirm.
+- Automatic backups can wait until the laptop is plugged in.
+
+### Changed
+- Restored files are moved into place only when complete. Cancelling a restore changes nothing in the chosen folder.
+- Recovery now fails with a list of missing items instead of reporting success when something did not come back.
+
+### Fixed
+- **Cleanup could fail on a nearly full disk and leave no way to free space.** It now works in steps that fit the available space.
+- Changing the destination during a backup could make the new destination unusable.
+- A disk mounted inside a chosen folder could disappear without the copy being marked as incomplete.
+- A wrong password when listing copies is now recognized, and an outdated saved password is asked for again.
+- Server passwords could appear in history when the user name was an email address.
+- A new copy could be deleted right away if older ones had dates in the future.
+- Files with names that are not valid UTF-8 can now be recovered individually.
+- Several backup messages were still in Portuguese when the app was in English.
+
 ## [0.4.0] - 2026-12-25
 
 ### Added

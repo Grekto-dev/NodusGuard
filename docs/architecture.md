@@ -26,6 +26,10 @@ NodusGuard is a modular, open-source security suite targeting Linux Mint 22.x (U
 
 `mintsec/restic_repo.py` measures the compressed size with `restic backup --dry-run` before writing. If the backup does not fit the user's limit (or free space minus a reserve), older NodusGuard copies from the same computer are deleted when that should make room; the latest copy and the last complete one are never deleted. Because `restic` cannot predict how much data a new backup shares with a copy about to be deleted, the estimate is repeated after each deletion. Growth is watched during the backup, and data from an interrupted run is pruned. Local repositories do not use restic's cache, so nothing is stored outside the destination.
 
+`mintsec/backup_plan.py` defines what goes into a backup: folders, exclusions, file types, name rules, and the recommended and manual modes. The same rules feed both `restic` and the "What takes up space" analysis. Links to folders elsewhere are followed only when the link itself is checked; otherwise they are reported.
+
+Names and pins are stored as `restic` tags, so they survive a reinstall. Pinned copies are never removed by automatic cleanup. Cleanup repacks in steps sized to the free space, so it also works on a nearly full disk. Restores go to a temporary subfolder first and are moved into place only when complete.
+
 ## Core Commands
 
 ```bash

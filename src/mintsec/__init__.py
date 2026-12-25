@@ -1,4 +1,4 @@
 """Núcleo da Suíte de Segurança para Linux Mint."""
 
 APP_NAME = "NodusGuard"
-__version__ = "0.4.0"
+__version__ = "0.4.1"

@@ -16,46 +16,31 @@ import re
 import shutil
 import socket
 import threading
+import urllib.parse
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from mintsec.backup_plan import SourceSelection
 from mintsec.contracts import xdg_dir
 from mintsec.formatting import parse_timestamp
 from mintsec.runner import CommandResult
 
 SNAPSHOT_TAG = "nodusguard"
+UNKNOWN_BYTE = "\ufffd"  # o que o restic escreve no lugar de um byte fora de UTF-8
+# Guardadas na própria cópia, para valerem também em outro computador ou após reinstalar
+PINNED_TAG = "nodusguard-fixa"
+_NAME_TAG = "nodusguard-nome:"
 
-# Pastas que programas recriam sozinhos: ocupam muito, mudam sempre e não são trabalho do usuário.
-REBUILDABLE_PATTERNS = (
-    "node_modules",
-    ".venv",
-    "venv",
-    "__pycache__",
-    "*.pyc",
-    ".cache",
-    ".gradle",
-    ".tox",
-    "*.blend1",
-    "*.part",
-    "*.crdownload",
-    ".Trash-*",
-    "lost+found",
-)
-
-RETENTION_POLICIES: dict[str, tuple[str, ...]] = {
-    "minimal": ("--keep-last", "2"),
-    "balanced": ("--keep-daily", "7", "--keep-weekly", "4"),
-    "long": ("--keep-daily", "7", "--keep-weekly", "4", "--keep-monthly", "12"),
-}
-
+_MIN_REPACK_BYTES = 20 * 1024**2  # um pacote do restic
+_INDEX_ROOM_BYTES = 8 * 1024**2  # índices gravados durante a limpeza
+_MAX_PRUNE_STEPS = 200
 _EXIT_PARTIAL = 3  # alguns arquivos de origem não puderam ser lidos; a cópia existe
 _WATCH_SECONDS = 1.0
 _ADDED_RE = re.compile(r"^Would add to the repository: .*?(?:\(([\d.]+)\s+(\w+)\s+stored\))?$", re.MULTILINE)
 _UNITS = {"B": 1, "KiB": 1024, "MiB": 1024**2, "GiB": 1024**3, "TiB": 1024**4}
 _PARTIAL_FILE_RE = re.compile(r"^[0-9a-f]{64}-tmp-\d+$")
-_GLOB_CHARS_RE = re.compile(r"([\\*?\[\]])")
 
 
 class BackupError(RuntimeError):
@@ -104,33 +89,28 @@ class SpaceEstimate:
         return {**asdict(self), "fits": self.fits}
 
 
-@dataclass
-class SourceSelection:
-    """O que entra na cópia e o que fica de fora."""
-
-    paths: list[str]
-    skip_rebuildable: bool = True
-    max_file_bytes: int = 0
-    excluded: list[str] = field(default_factory=list)
-
-    def arguments(self) -> list[str]:
-        args = ["--exclude-caches"]
-        if self.skip_rebuildable:
-            args += [f"--exclude={pattern}" for pattern in REBUILDABLE_PATTERNS]
-        if self.max_file_bytes > 0:
-            args.append(f"--exclude-larger-than={self.max_file_bytes}")
-        args += [f"--exclude={literal_pattern(path)}" for path in self.excluded]
-        return [*args, "--", *self.paths]
-
-
-def literal_pattern(path: str) -> str:
-    """Impede que colchetes e asteriscos em nomes de arquivo virem curingas do restic."""
-    return _GLOB_CHARS_RE.sub(r"\\\1", path)
-
-
 def public_name(repo: str) -> str:
     """Endereço do destino sem a senha que alguns servidores recebem na URL."""
-    return re.sub(r"(//[^/:@]*):[^/]*@", r"\1:***@", repo)
+    # O usuário pode ser um e-mail e a senha pode ter "/" ou "@": vale tudo até o último "@"
+    return re.sub(r"(//[^:/]*):.*@", r"\1:***@", repo)
+
+
+def is_pinned(snapshot: dict[str, Any]) -> bool:
+    return PINNED_TAG in (snapshot.get("tags") or [])
+
+
+def identity(snapshot: dict[str, Any]) -> str:
+    """Identificador que não muda quando a cópia ganha nome ou é fixada."""
+    return str(snapshot.get("original") or snapshot["id"])
+
+
+def name_tag(name: str) -> str:
+    return _NAME_TAG + name.replace("%", "%25").replace(",", "%2C")  # a vírgula separa etiquetas no restic
+
+
+def snapshot_name(snapshot: dict[str, Any]) -> str:
+    tag = next((t for t in snapshot.get("tags") or [] if t.startswith(_NAME_TAG)), _NAME_TAG)
+    return urllib.parse.unquote(tag[len(_NAME_TAG) :])
 
 
 def is_remote(repo: str) -> bool:
@@ -163,13 +143,23 @@ class ResticRepository:
     """Um repositório restic e a senha para abri-lo."""
 
     def __init__(
-        self, *, runner: Any, binary: str, repo: str, password: str, append_only: bool = False
+        self,
+        *,
+        runner: Any,
+        binary: str,
+        repo: str,
+        password: str,
+        append_only: bool = False,
+        reserve_bytes: int = 0,
+        limit_bytes: int | None = None,
     ) -> None:
         self.runner = runner
         self.binary = binary
         self.repo = repo
         self.remote = is_remote(repo)
         self.append_only = append_only
+        self.reserve_bytes = reserve_bytes  # 0 = automático
+        self.limit_bytes = limit_bytes
         self.host = socket.gethostname()
         # Outras variáveis do restic no ambiente trocariam a senha ou o destino escolhidos na tela
         inherited = {
@@ -194,11 +184,13 @@ class ResticRepository:
     def _checked(self, command: str, *args: str, failure: str, **kwargs: Any) -> CommandResult:
         res = self.run(command, *args, **kwargs)
         if res.returncode != 0:
+            if "wrong password" in res.stderr.lower():
+                raise WrongPassword("Senha das cópias incorreta.")
             if "no space left on device" in res.stderr.lower():
                 raise BackupError(
                     "O disco do destino está cheio até para esta operação. Libere alguns MB nele e tente de novo."
                 )
-            raise BackupError(f"{failure}: {_last_line(res.stderr)}")
+            raise BackupError(f"{failure}: {last_line(res.stderr)}")
         return res
 
     def is_prepared(self) -> bool:
@@ -215,7 +207,7 @@ class ResticRepository:
         if res.returncode != 0:
             if "wrong password" in res.stderr.lower():
                 raise WrongPassword("Senha das cópias incorreta.")
-            raise DestinationUnavailable(f"Não foi possível abrir o destino das cópias: {_last_line(res.stderr)}")
+            raise DestinationUnavailable(f"Não foi possível abrir o destino das cópias: {last_line(res.stderr)}")
         # Só remove travas de processos que já terminaram, como os de um app fechado no meio
         self.run("unlock", timeout=120.0)
         try:
@@ -255,7 +247,7 @@ class ResticRepository:
         if self.remote:
             return None
         usage = shutil.disk_usage(self.repo)
-        return max(0, usage.free - disk_reserve(usage.total))
+        return max(0, usage.free - (self.reserve_bytes or disk_reserve(usage.total)))
 
     def shares_disk_with(self, paths: list[str]) -> bool:
         if self.remote:
@@ -268,7 +260,7 @@ class ResticRepository:
         sources: SourceSelection,
         *,
         limit: int | None,
-        compress: bool,
+        compression: str | None,
         cancel_event: threading.Event | None = None,
     ) -> SpaceEstimate:
         """Simula a cópia: lê e comprime tudo, sem gravar nada."""
@@ -277,7 +269,7 @@ class ResticRepository:
             "backup",
             "--dry-run",
             "-v",
-            *(["--compression", "max"] if compress else []),
+            *(["--compression", compression] if compression else []),
             *sources.arguments(),
             cancel_event=cancel_event,
         )
@@ -286,7 +278,7 @@ class ResticRepository:
         added = _ADDED_RE.search(res.stdout)
         processed = re.search(r"^processed (\d+) files, ([\d.]+)\s+(\w+)\s+in", res.stdout, re.MULTILINE)
         if res.returncode not in (0, _EXIT_PARTIAL) or added is None or added[1] is None or processed is None:
-            raise BackupError(f"Falha ao calcular o espaço da cópia: {_last_line(res.stderr)}")
+            raise BackupError(f"Falha ao calcular o espaço da cópia: {last_line(res.stderr)}")
         return SpaceEstimate(
             files=int(processed[1]),
             source_bytes=int(float(processed[2]) * _UNITS.get(processed[3], 1)),
@@ -302,7 +294,7 @@ class ResticRepository:
         sources: SourceSelection,
         *,
         allowance: int | None,
-        compress: bool,
+        compression: str | None,
         on_progress: Callable[[float], None] | None = None,
         cancel_event: threading.Event | None = None,
         background: bool = False,
@@ -360,7 +352,7 @@ class ResticRepository:
                 SNAPSHOT_TAG,
                 "--host",
                 self.host,
-                *(["--compression", "max"] if compress else []),
+                *(["--compression", compression] if compression else []),
                 *sources.arguments(),
                 on_line=_on_line,
                 cancel_event=stop,
@@ -387,7 +379,7 @@ class ResticRepository:
                 self.discard_unfinished()
             except BackupError:
                 pass  # o motivo original importa mais; a próxima cópia limpa os restos
-            raise BackupError(f"Falha na cópia: {_last_line(res.stderr)}")
+            raise BackupError(f"Falha na cópia: {last_line(res.stderr)}")
         summary["unreadable"] = sum(1 for line in res.stderr.splitlines() if '"message_type":"error"' in line)
         summary["partial"] = res.returncode == _EXIT_PARTIAL
         return summary
@@ -397,8 +389,36 @@ class ResticRepository:
         if self.append_only:
             return
         self.run("unlock", timeout=120.0)
-        self._checked("prune", "--max-unused", "0", failure="Falha ao liberar espaço das cópias")
+        self._prune()
         self._remove_partial_files()
+
+    def _prune(self) -> None:
+        """Devolve o espaço que nenhuma cópia usa.
+
+        O restic regrava os pacotes parcialmente usados antes de apagar os antigos. Sem controle, isso
+        chegaria a dobrar o espaço em uso e, com o disco quase cheio, impediria qualquer limpeza.
+        """
+        failure = "Falha ao liberar espaço das cópias"
+        if self.remote:
+            self._checked("prune", "--max-unused", "5%", failure=failure)  # reescrever tudo sairia caro
+            return
+        used = self.used_bytes()
+        if self._room_to_repack(used) < used:
+            self._checked("prune", "--max-unused", "unlimited", failure=failure)  # só apaga, não regrava
+        for _step in range(_MAX_PRUNE_STEPS):
+            used = self.used_bytes()
+            room = self._room_to_repack(used)
+            if room < _MIN_REPACK_BYTES:
+                return
+            self._checked("prune", "--max-unused", "0", "--max-repack-size", str(room), failure=failure)
+            if room >= used or used - self.used_bytes() < 1024**2:
+                return
+
+    def _room_to_repack(self, used: int) -> int:
+        room = shutil.disk_usage(self.repo).free - _INDEX_ROOM_BYTES
+        if self.limit_bytes is not None:
+            room = min(room, max(self.limit_bytes - used, _MIN_REPACK_BYTES))
+        return room
 
     def _remove_partial_files(self) -> None:
         """Remove pacotes que o restic escrevia ao ser encerrado; o prune não os enxerga."""
@@ -417,9 +437,14 @@ class ResticRepository:
         res = self._checked("snapshots", "--json", *ours, failure="Falha ao listar cópias", timeout=300.0)
         return sorted(json.loads(res.stdout or "[]") or [], key=lambda item: parse_timestamp(item["time"]))
 
-    def apply_retention(self, policy: str, *, keep: set[str]) -> None:
-        """Mantém as cópias da política e as de ``keep``; não toca nas de outros programas ou computadores."""
-        failure = "Falha ao apagar cópias antigas"
+    def expired(self, keep_counts: dict[str, int], *, keep: set[str]) -> list[str]:
+        """Cópias deste computador que a regra dispensa; as fixadas e ``keep`` (``identity``) nunca entram.
+
+        Não olha para as de outros programas ou computadores.
+        """
+        rules = [arg for period, count in keep_counts.items() if count > 0 for arg in (f"--keep-{period}", str(count))]
+        if not rules:
+            return []
         res = self._checked(
             "forget",
             "--dry-run",
@@ -430,23 +455,44 @@ class ResticRepository:
             self.host,
             "--group-by",
             "host",
-            *RETENTION_POLICIES[policy],
-            failure=failure,
+            *rules,
+            failure="Falha ao apagar cópias antigas",
         )
         # Com --dry-run o restic pode acrescentar texto depois do JSON
         groups, _end = json.JSONDecoder().raw_decode(res.stdout.strip() or "[]")
-        expired = [str(item["id"]) for group in groups for item in group.get("remove") or []]
-        expired = [snapshot_id for snapshot_id in expired if snapshot_id not in keep]
-        if expired:
-            unused = "5%" if self.remote else "0"
-            self._checked("forget", *expired, "--prune", "--max-unused", unused, failure=failure)
+        removable = [item for group in groups for item in group.get("remove") or []]
+        return [str(item["id"]) for item in removable if identity(item) not in keep and not is_pinned(item)]
 
-    def delete(self, snapshot_id: str) -> None:
-        self._checked(
-            "forget", snapshot_id, "--prune", "--max-unused", "0", failure="Falha ao apagar a cópia"
-        )
+    def delete(self, *snapshot_ids: str) -> None:
+        if not snapshot_ids:
+            return  # sem indicar cópias, o forget agiria sobre todas
+        self._checked("forget", *snapshot_ids, failure="Falha ao apagar a cópia")
+        self._prune()
+
+    def retag(self, snapshot_id: str, *, add: list[str], remove: list[str]) -> str:
+        """Troca etiquetas de uma cópia. O restic a regrava, e o novo identificador é devolvido."""
+        changes = [arg for tag in remove for arg in ("--remove", tag)] + [arg for tag in add for arg in ("--add", tag)]
+        origin = next(identity(s) for s in self.snapshots() if s["id"] == snapshot_id)
+        self._checked("tag", *changes, snapshot_id, failure="Falha ao alterar a cópia")
+        return next(str(s["id"]) for s in reversed(self.snapshots()) if identity(s) == origin)
+
+    def list_folder(self, snapshot_id: str, folder: str) -> list[dict[str, Any]]:
+        """Itens guardados diretamente em uma pasta da cópia, pastas primeiro."""
+        # Um nome fora de UTF-8 volta do restic com "\ufffd" e não serve para pedir a pasta: lista tudo e filtra
+        wanted = [] if UNKNOWN_BYTE in folder else [folder]
+        res = self._checked("ls", "--no-lock", "--json", snapshot_id, *wanted, failure="Falha ao ler a cópia", timeout=600.0)
+        items = []
+        for line in res.stdout.splitlines():
+            try:
+                item = json.loads(line)
+            except ValueError:
+                continue
+            path = item.get("path")
+            if path and path != folder and os.path.dirname(path) == (folder.rstrip("/") or "/"):
+                items.append({key: item.get(key) for key in ("name", "path", "type", "size", "mtime")})
+        return sorted(items, key=lambda item: (item["type"] != "dir", str(item["name"]).casefold()))
 
 
-def _last_line(text: str) -> str:
+def last_line(text: str) -> str:
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     return public_name(lines[-1]) if lines else "sem detalhes"
