@@ -1181,13 +1181,21 @@ class RecoveryService(ModuleService):
             dest.mkdir(parents=True, exist_ok=True)
             # Um arquivo interrompido no meio já tem o tamanho final: só vai para o lugar o que terminou
             stage = Path(tempfile.mkdtemp(prefix="recuperacao-incompleta-", dir=dest))
+            problems: list[str] = []
             try:
                 for includes in batches:
                     res = repo.run("restore", clean_snap_id, "--target", str(stage), *includes, cancel_event=cancel_event)
                     if res.cancelled:
                         raise BackupCancelled("Recuperação cancelada. Nada foi alterado na pasta de destino.")
                     if res.returncode != 0:
-                        raise BackupError(f"Falha ao restaurar arquivos: {last_line(res.stderr)}")
+                        problems += [line.strip() for line in res.stderr.splitlines() if line.strip()] or ["sem detalhes"]
+                if problems and not any(path.is_file() for path in stage.rglob("*")):
+                    raise BackupError(f"Falha ao restaurar arquivos: {problems[0]}")
+                if problems:
+                    # Um erro num item (como um link num pendrive exFAT) não pode custar os demais. Ficam à
+                    # parte porque um arquivo com erro pode ter o tamanho certo e o conteúdo errado
+                    kept = stage.rename(stage.with_name(stage.name.replace("incompleta", "com-erros")))
+                    raise BackupError(f"A recuperação teve erros. O que voltou está em {kept}. Confira: {problems[0]}")
                 missing = [str(path) for path in paths if not _came_back(stage, str(path))]
                 _move_into(stage, dest)
             finally:

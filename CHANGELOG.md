@@ -5,6 +5,11 @@ All notable changes to **NodusGuard** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- An error in a single item during a restore, such as a link that the destination disk does not support, no longer discards everything else that was recovered. The recovered files are kept in a separate folder, and the error is shown.
+
 ## [0.4.1] - 2026-12-25
 
 ### Added

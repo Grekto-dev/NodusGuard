@@ -2610,6 +2610,7 @@ _PT_TO_EN_PATTERNS: tuple[tuple[re.Pattern[str], Any], ...] = (
     (re.compile(r"^Tipo de destino inválido: (.+)$"), lambda m: f"Invalid destination type: {m.group(1)}"),
     (re.compile(r"^Caminho de repositório restic inválido: (.*)$"), lambda m: f"Invalid backup destination: {m.group(1)}"),
     (re.compile(r"^Caminho inválido para restauração: (.*)$"), lambda m: f"Invalid path to restore: {m.group(1)}"),
+    (re.compile(r"^A recuperação teve erros\. O que voltou está em (.+?)\. Confira: (.+)$"), lambda m: f"The recovery had errors. What came back is in {m.group(1)}. Check: {m.group(2)}"),
     (re.compile(r"^Falha ao restaurar arquivos: (.+)$"), lambda m: f"Could not restore files: {m.group(1)}"),
     (re.compile(r"^Falha ao testar restauração: (.+)$"), lambda m: f"Could not test the restore: {m.group(1)}"),
     (re.compile(r"^Falha ao listar arquivos do instantâneo: (.+)$"), lambda m: f"Could not list the files in the copy: {m.group(1)}"),

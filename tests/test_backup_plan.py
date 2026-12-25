@@ -364,6 +364,31 @@ class CustomBackupTests(BackupCase):
             )
         self.assertEqual([p.name for p in out.iterdir()], ["ja-estava.txt"])
 
+    def test_an_error_in_one_item_does_not_discard_the_others(self) -> None:
+        self._write("foto.jpg", text="foto")
+        self.svc.init_repository(password=PASSWORD)
+        self.svc.backup_now(password=PASSWORD)
+        copy = self._ids()[0]
+        real_run = self.svc.runner.run
+
+        def _with_error(argv, **kwargs):
+            res = real_run(argv, **kwargs)
+            if argv[1] == "restore":
+                return CommandResult(res.argv, 1, "", "ignoring error for /atalho: symlink: not permitted\nFatal: 1 error")
+            return res
+
+        out = self.root / "volta"
+        with mock.patch.object(self.svc.runner, "run", _with_error):
+            with self.assertRaisesRegex(BackupError, "com-erros-.*atalho"):
+                self.svc.restore_files(snapshot_id=copy, paths=[str(self.docs)], destination_dir=out, password=PASSWORD)
+        self.assertEqual([p.read_text() for p in out.rglob("foto.jpg")], ["foto"])
+        with mock.patch.object(self.svc.runner, "run", return_value=CommandResult((), 1, "", "Fatal: x")):
+            with self.assertRaisesRegex(BackupError, "Falha ao restaurar arquivos: Fatal: x"):
+                self.svc.restore_files(
+                    snapshot_id=copy, paths=[str(self.docs)], destination_dir=self.root / "v2", password=PASSWORD
+                )
+        self.assertEqual(list((self.root / "v2").iterdir()), [], "sem nada recuperado, não sobra pasta vazia")
+
     def test_restore_says_what_did_not_come_back(self) -> None:
         odd = os.fsencode(self.docs) + b"/relat\xf3rio.txt"
         with open(odd, "wb") as handle:
