@@ -285,6 +285,10 @@ class BrowsingServiceTests(_TempDirTest):
     def setUp(self) -> None:
         super().setUp()
         self.runner = _DnsRunner()
+        # O resolv.conf desta máquina não pode decidir o resultado
+        patcher = mock.patch.object(dns_filter, "RESOLV_CONF", self.root / "resolv.conf")
+        patcher.start()
+        self.addCleanup(patcher.stop)
         state = self.root / "dns"
         state.mkdir()
         self.files = FilterFiles(state)

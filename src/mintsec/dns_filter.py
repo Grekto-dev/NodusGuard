@@ -145,11 +145,12 @@ def _by_link(output: str) -> dict[str, list[str]]:
     return result
 
 
-def find_conflict(domains: str, dns_over_tls: str, resolv_conf: Path = RESOLV_CONF) -> tuple[str, str] | None:
+def find_conflict(domains: str, dns_over_tls: str, resolv_conf: Path | None = None) -> tuple[str, str] | None:
     """Motivo para o filtro não poder atuar, como (tipo, interface), ou None.
 
     Recebe as saídas de ``resolvectl domain`` e ``resolvectl dnsovertls``.
     """
+    resolv_conf = resolv_conf or RESOLV_CONF
     if resolv_conf.exists() and set(_nameservers(resolv_conf)) != {_STUB_ADDRESS}:
         return "resolv_conf", ""
     for link, names in _by_link(domains).items():

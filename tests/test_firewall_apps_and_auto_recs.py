@@ -16,6 +16,7 @@ from mintsec.auth import CallerAuthorizer
 from mintsec.config import ConfigStore
 from mintsec.contracts import ModuleState, load_manifests
 from mintsec.dbus_client import SystemModuleClient
+from mintsec import dns_filter
 from mintsec.dns_filter import FilterFiles
 from mintsec.firewall_apps import (
     detect_app_presets,
@@ -368,6 +369,9 @@ class FirewallAppsAndAutoRecsTests(unittest.TestCase):
                 mock_allow.assert_called_once()
 
     def test_auto_recommendations_and_apply_all(self) -> None:
+        patcher = mock.patch.object(dns_filter, "RESOLV_CONF", self.root / "resolv.conf")
+        patcher.start()  # o desta máquina não pode decidir o resultado
+        self.addCleanup(patcher.stop)
         ctrl, runner = self._make_controller()
         # Tudo desabilitado inicialmente + scan pendente + banco ausente + auto_quick_scan off
         ctrl.config_store.update(auto_quick_scan_enabled=False)
@@ -440,6 +444,8 @@ Gtk.init([])
 
 from mintsec.auth import CallerAuthorizer
 import json
+from mintsec import dns_filter
+dns_filter.RESOLV_CONF = Path("/nonexistent")
 from mintsec.dns_filter import FilterFiles
 from mintsec.formatting import now_iso
 from mintsec.config import ConfigStore
