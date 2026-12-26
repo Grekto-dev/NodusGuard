@@ -44,6 +44,11 @@ from mintsec.services.recovery import _include_batches
 _CACHE_TAG = "Signature: 8a477f597d28d172789f06886806bc55\n"
 
 
+def _noise(size: int) -> bytes:
+    """Bytes aleatórios que nunca começam, por acaso, como um arquivo conhecido (1 em 1.800 começaria)."""
+    return b"\x01" + os.urandom(size - 1)
+
+
 def _children(folder: str) -> list[str]:
     return [entry.path for entry in os.scandir(folder)]
 
@@ -406,7 +411,7 @@ class CustomBackupTests(BackupCase):
                 files = self._docs_with_two_copies()
                 before = self._ids()
                 for path in files:
-                    path.write_bytes(os.urandom(9000))
+                    path.write_bytes(_noise(9000))
                     if name != "no lugar":
                         path.rename(path.with_name(f"{path.stem[::-1]}.zzq"))
                 for _attempt in range(2):
@@ -448,7 +453,7 @@ class CustomBackupTests(BackupCase):
                 for path in files:
                     made.append(target(path))
                     made[-1].parent.mkdir(exist_ok=True)
-                    made[-1].write_bytes(os.urandom(len(good) + 48))
+                    made[-1].write_bytes(_noise(len(good) + 48))
                     path.unlink()
                 with self.assertRaises(SuspiciousChanges) as raised:
                     self.svc.backup_now(password=PASSWORD, initiated_by="schedule")
@@ -462,7 +467,7 @@ class CustomBackupTests(BackupCase):
         files = self._docs_with_two_copies()
         self.svc._update_state(changes_accepted_at="2099-01-01T00:00:00+00:00", last_backup_at="2099-01-01T00:00:00+00:00")
         for path in files:
-            path.write_bytes(os.urandom(9000))
+            path.write_bytes(_noise(9000))
         with self.assertRaises(SuspiciousChanges):
             self.svc.backup_now(password=PASSWORD)
 
@@ -470,7 +475,7 @@ class CustomBackupTests(BackupCase):
         files = self._docs_with_two_copies()
         good = files[0].read_bytes()
         for path in files:
-            path.write_bytes(os.urandom(9000))
+            path.write_bytes(_noise(9000))
         with self.assertRaises(SuspiciousChanges):
             self.svc.backup_now(password=PASSWORD)
         for path in files:
@@ -481,13 +486,13 @@ class CustomBackupTests(BackupCase):
     def test_ordinary_changes_do_not_hold_the_backup(self) -> None:
         files = self._docs_with_two_copies()
         for path in files[:4]:
-            path.write_bytes(os.urandom(9000))  # poucos: pode ser coincidência
+            path.write_bytes(_noise(9000))  # poucos: pode ser coincidência
         for path in files[4:]:
             path.unlink()  # apagar não é embaralhar
         folder = self.docs / "arquivo morto"
         folder.mkdir()
         for index in range(20):
-            (folder / f"velho{index}.pdf").write_bytes(os.urandom(9000))  # novos: não há versão boa a proteger
+            (folder / f"velho{index}.pdf").write_bytes(_noise(9000))  # novos: não há versão boa a proteger
         self.svc.backup_now(password=PASSWORD)
 
     def test_restore_says_what_did_not_come_back(self) -> None:

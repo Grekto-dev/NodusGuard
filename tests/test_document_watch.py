@@ -46,11 +46,16 @@ time.sleep(60)
 """
 
 
+def _noise(size: int) -> bytes:
+    """Bytes aleatórios que nunca começam, por acaso, como um arquivo conhecido (1 em 1.800 começaria)."""
+    return b"\x01" + os.urandom(size - 1)
+
+
 class ScrambledTests(unittest.TestCase):
     def test_tells_scrambled_data_from_documents(self) -> None:
-        noise = os.urandom(4096)
+        noise = _noise(4096)
         self.assertTrue(is_scrambled(noise))
-        self.assertTrue(is_scrambled(os.urandom(200)))
+        self.assertTrue(is_scrambled(_noise(1000)))
         self.assertFalse(is_scrambled(_TEXT.encode()[:4096]))
         self.assertFalse(is_scrambled(b"PK\x03\x04" + noise))
         self.assertFalse(is_scrambled(b""))
@@ -59,7 +64,7 @@ class ScrambledTests(unittest.TestCase):
         self.assertFalse(lost_its_format("/x/dados.bin", noise), "sem formato conhecido, não dá para afirmar")
 
     def test_media_without_a_plain_signature_is_not_scrambled(self) -> None:
-        noise = os.urandom(4096)
+        noise = _noise(4096)
         for start in (b"\xff\xfb\x90\x00", b"\0\0\0\x20ftypisom", b"\xff\x0a", b"wvpk"):
             self.assertFalse(is_scrambled(start + noise), start)
 
@@ -167,7 +172,7 @@ class WatcherTests(WatcherCase):
     def test_warns_when_originals_are_erased_long_after(self) -> None:
         self._watch()
         for index in range(len(self.files)):
-            (self.docs / f"{index:x}.qzx").write_bytes(os.urandom(9000))
+            (self.docs / f"{index:x}.qzx").write_bytes(_noise(9000))
         self.assertFalse(self.reported.wait(4), "arquivos novos, por si, não são dano")
         for path in self.files:
             path.unlink()
@@ -178,7 +183,7 @@ class WatcherTests(WatcherCase):
         out.mkdir()
         self._watch()
         for index, path in enumerate(self.files):
-            (out / f"{index}.bin").write_bytes(os.urandom(9000))
+            (out / f"{index}.bin").write_bytes(_noise(9000))
             path.unlink()
         self.assertTrue(self.reported.wait(5))
         self.assertFalse(self.reports[0].is_certain, "sinal mais fraco: avisa, mas não pausa sozinho")
@@ -186,7 +191,7 @@ class WatcherTests(WatcherCase):
     def test_renaming_or_moving_good_documents_is_ignored(self) -> None:
         self._watch()
         for index in range(10):
-            (self.docs / f"baixado{index}.bin").write_bytes(os.urandom(5000))
+            (self.docs / f"baixado{index}.bin").write_bytes(_noise(5000))
         (self.docs / "outra").mkdir()
         time.sleep(0.2)
         for path in self.files:
@@ -198,14 +203,14 @@ class WatcherTests(WatcherCase):
         with mock.patch.object(self.service, "handle_damage", side_effect=OSError(28, "sem espaço")) as handler:
             with self.assertLogs("mintsec.document_watch", "ERROR"):
                 for path in self.files[:10]:
-                    path.write_bytes(os.urandom(5000))
+                    path.write_bytes(_noise(5000))
                 deadline = time.monotonic() + 6
                 while not handler.called and time.monotonic() < deadline:
                     time.sleep(0.05)
                 time.sleep(0.2)
         self.assertTrue(self.watcher.active)
         for path in self.files[10:20]:
-            path.write_bytes(os.urandom(5000))
+            path.write_bytes(_noise(5000))
         self.assertTrue(self.reported.wait(6))
 
     def test_says_when_it_cannot_watch(self) -> None:
@@ -269,10 +274,10 @@ class WatcherTests(WatcherCase):
         for path in self.files:
             path.write_text(_TEXT + "nova linha\n")
         for index in range(10):
-            (self.docs / f"baixado{index}.bin").write_bytes(os.urandom(5000))
-            (self.docs / f"b{index}.zip").write_bytes(b"PK\x03\x04" + os.urandom(5000))
+            (self.docs / f"baixado{index}.bin").write_bytes(_noise(5000))
+            (self.docs / f"b{index}.zip").write_bytes(b"PK\x03\x04" + _noise(5000))
         for path in self.files[:3]:
-            path.write_bytes(os.urandom(5000))
+            path.write_bytes(_noise(5000))
         self.assertFalse(self.reported.wait(2.5))
 
     def test_new_and_moved_folders_are_followed(self) -> None:
@@ -289,8 +294,8 @@ class WatcherTests(WatcherCase):
             (new / f"x{n}.txt").write_text(_TEXT)
         time.sleep(0.3)
         for n in range(3):
-            (self.docs / "chegou" / f"n{n}.txt").write_bytes(os.urandom(5000))
-            (self.docs / "nova" / "funda" / f"x{n}.txt").write_bytes(os.urandom(5000))
+            (self.docs / "chegou" / f"n{n}.txt").write_bytes(_noise(5000))
+            (self.docs / "nova" / "funda" / f"x{n}.txt").write_bytes(_noise(5000))
         self.assertTrue(self.reported.wait(5))
 
     def test_can_be_stopped_and_started_again(self) -> None:

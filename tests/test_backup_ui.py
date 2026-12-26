@@ -340,7 +340,7 @@ for paper in papers: paper.write_text("texto comum\n" * 400)
 page.on_option_changed(include_paths=[str(docs)])
 page.run_backup(PASSWORD); assert pump(idle), feedback()
 pump(seconds=1.2)
-for paper in papers: paper.write_bytes(os.urandom(9000))
+for paper in papers: paper.write_bytes(b"\x01" + os.urandom(8999))
 choices = iter(["later", "mine"])
 seen = []
 class Choosing(DamagedDocumentsDialog):
