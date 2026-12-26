@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.5.0] - 2026-12-26
 
 ### Added
-- **Ransomware watch**: while NodusGuard is open, it follows your personal and backed-up folders and warns you when several documents turn into unreadable data in a row. If you choose **Pause the program and alert** in Settings, the program responsible is paused, and you decide whether to resume or close it.
+- **Ransomware watch**: while NodusGuard is open, it follows your personal and backed-up folders and warns you when several documents turn into unreadable data in a row. If you choose **Pause the program and alert** in Settings, the program is paused when NodusGuard can identify it, and you decide whether to resume or close it. This is a safety net, not a guarantee: some files change before it reacts, and a very fast or slow attack can get through. Keep a copy on a disk that stays disconnected.
 - **Backups protect your good copies**: if several documents became unreadable since the last copy, the backup stops before copying anything or deleting older copies, and asks you what to do. Renaming the files or moving them to another folder does not get around this.
 
 ### Changed
