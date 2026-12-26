@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import builtins
 import os
 import subprocess
 import sys
@@ -11,6 +12,7 @@ import unittest
 from pathlib import Path
 
 from mintsec.formatting import format_bytes, format_confirmed_at, format_local_datetime
+from mintsec_ui import i18n
 from mintsec_ui.i18n import localize_text, set_language
 
 
@@ -34,6 +36,12 @@ class LanguageIsolationTests(unittest.TestCase):
         self.assertEqual(localize_text("Antivirus enabled"), "Antivírus ativado")
         self.assertEqual(localize_text("Module enabled: firewall"), "Módulo ativado: firewall")
         set_language("en")
+
+    def test_every_translation_rule_can_run(self) -> None:
+        """Um nome inexistente numa regra só apareceria quando aquele texto fosse exibido."""
+        for pattern, rule in i18n._PT_TO_EN_PATTERNS:
+            missing = [n for n in rule.__code__.co_names if not hasattr(i18n, n) and not hasattr(builtins, n)]
+            self.assertLessEqual(set(missing), {"group", "get", "strip", "lower", "replace", "split", "start", "end"}, pattern.pattern)
 
     def test_xephyr_english_ui_zero_portuguese_leaks(self) -> None:
         repo_root = Path(__file__).resolve().parents[1]

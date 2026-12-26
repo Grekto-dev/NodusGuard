@@ -93,14 +93,29 @@ def atomic_write_json(path: Path, payload: Any, mode: int = 0o600) -> None:
     except UnicodeEncodeError:
         # Nomes de arquivo fora de UTF-8 só sobrevivem à ida e volta escritos com escapes
         serialized = json.dumps(payload, indent=2) + "\n"
+    if len(serialized) > _MAX_JSON_BYTES // 2:  # um caractere pode ocupar mais de um byte
+        if len(serialized.encode("utf-8")) > _MAX_JSON_BYTES:
+            raise ValueError(f"Dados demais para gravar em {path.name}.")  # gravado, não poderia ser lido depois
     atomic_write_text(path, serialized, mode=mode)
 
 
 _MAX_JSON_BYTES = 16 * 1024 * 1024
 
 
+def _set_aside(path: Path) -> None:
+    """Guarda um arquivo ilegível com outro nome: recomeçar é melhor do que travar o aplicativo."""
+    try:
+        os.replace(path, unreadable_copy(path))
+    except OSError:
+        pass
+
+
+def unreadable_copy(path: Path) -> Path:
+    return path.with_name(f"{path.name}.ilegivel")
+
+
 def read_json_safe(path: Path, default: Any) -> Any:
-    """Lê JSON com proteção contra symlink, tamanho excessivo e arquivo corrompido."""
+    """Lê JSON com proteção contra symlink. Um arquivo ilegível é guardado à parte e vale o padrão."""
     try:
         st = os.lstat(path)
     except FileNotFoundError:
@@ -110,12 +125,18 @@ def read_json_safe(path: Path, default: Any) -> Any:
     if not stat.S_ISREG(st.st_mode):
         raise PermissionError(f"Caminho esperado como arquivo regular inválido: {path}")
     if st.st_size > _MAX_JSON_BYTES:
-        raise ValueError(f"Arquivo JSON excede o limite de segurança (16 MiB): {path}")
+        _set_aside(path)
+        return default
     try:
         with path.open("r", encoding="utf-8") as handle:
-            return json.load(handle)
-    except (json.JSONDecodeError, UnicodeDecodeError):
+            data = json.load(handle)
+    except (ValueError, RecursionError):
+        _set_aside(path)
         return default
+    if default is not None and not isinstance(data, type(default)):
+        _set_aside(path)
+        return default
+    return data
 
 
 @dataclass(frozen=True)

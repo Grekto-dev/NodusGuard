@@ -15,7 +15,7 @@ from gi.repository import Gtk, Pango  # noqa: E402
 
 from mintsec.backup_plan import disk_choice, is_inside  # noqa: E402
 from mintsec.formatting import display_path, format_error_message  # noqa: E402
-from mintsec.restic_repo import BackupCancelled, BackupError, WrongPassword  # noqa: E402
+from mintsec.restic_repo import BackupCancelled, BackupError, SuspiciousChanges, WrongPassword  # noqa: E402
 from mintsec_ui.a11y import relate_label, set_accessible  # noqa: E402
 from mintsec_ui.actions import run_ui_task  # noqa: E402
 from mintsec_ui.dialogs.backup_choice import (  # noqa: E402
@@ -915,13 +915,31 @@ class RecoveryPage(Gtk.Box):
         )
 
     def _on_backup_now(self, *_args: object) -> None:
+        self.start_backup()
+
+    def start_backup(self, *, accept_changes: int = 0) -> None:
+        """Faz uma cópia a pedido do usuário; ``accept_changes`` é quantas mudanças em massa ele reconheceu."""
         if not self.options.flush():
             return
         password = self._password_for(tr("rec.pw_backup_title"), may_create=True)
         if password is not None:
-            self.run_backup(password)
+            self.run_backup(password, accept_changes=accept_changes)
 
-    def run_backup(self, password: str | None, *, on_automatic_end: Callable[[Exception | None], None] | None = None) -> None:
+    def _on_backup_failed(self, error: Exception) -> None:
+        if isinstance(error, SuspiciousChanges):
+            held = [p for p in self.app_window.controller.pending_store.list_open() if p.kind == "backup_held"]
+            if held and not self.app_window.has_open_dialog():
+                self.app_window.open_pending_review(held[0].pending_id)
+        elif not isinstance(error, BackupError):
+            self.app_window.show_error(error, operation=tr("win.activity_backup"))
+
+    def run_backup(
+        self,
+        password: str | None,
+        *,
+        on_automatic_end: Callable[[Exception | None], None] | None = None,
+        accept_changes: int = 0,
+    ) -> None:
         """Faz uma cópia; ``on_automatic_end`` indica que ela foi iniciada pela agenda."""
         recovery = self.app_window.controller.recovery
         automatic = on_automatic_end is not None
@@ -939,6 +957,7 @@ class RecoveryPage(Gtk.Box):
                 cancel_event=cancel_event,
                 on_progress=(lambda part: on_progress(int(part * 1000), 1000, "")) if on_progress else None,
                 initiated_by="schedule" if automatic else "user",
+                accept_changes=accept_changes,
             )
             try:
                 return result, recovery.list_snapshots(password=secret) if list_again else None
@@ -970,7 +989,7 @@ class RecoveryPage(Gtk.Box):
             label=tr("win.activity_backup"),
             on_success=_done,
             failure_key="rec.backup_fail_msg",
-            on_failure=on_automatic_end,
+            on_failure=on_automatic_end or self._on_backup_failed,
         )
 
     def _on_estimate(self, *_args: object) -> None:

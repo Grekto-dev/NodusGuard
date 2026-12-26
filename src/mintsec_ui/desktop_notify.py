@@ -50,9 +50,13 @@ class DesktopNotifier:
         body: str,
         actions: dict[str, Action] | None = None,
         critical: bool = False,
+        urgent: bool = False,
     ) -> bool:
-        """Mostra o aviso; com o agrupamento ligado, substitui o anterior do mesmo assunto."""
-        if self.is_suppressed():
+        """Mostra o aviso; com o agrupamento ligado, substitui o anterior do mesmo assunto.
+
+        ``urgent`` ignora o Não perturbe: é só para perda de dados em andamento.
+        """
+        if not urgent and self.is_suppressed():
             return False
         grouped = self._config_store.load().notifications_grouped
         buttons = [part for key, (label, _cb) in (actions or {}).items() for part in (key, label)]

@@ -24,11 +24,11 @@ NodusGuard enforces several structural safeguards:
 - **Outbound Connections**: NodusGuard contacts the ClamAV mirrors for definitions, GitHub once a day to look for a new version (can be turned off), and GitHub twice a day for block lists while Safe Browsing is on. No usage data is sent.
 - **Safe Recovery & Deactivation**: Disabling any module preserves existing user backups, quarantine archives, and firewall rules created outside NodusGuard.
 - **Resilient Input Validation**: Symlink traversal checks, path-chain root-ownership verification, strict package-name/domain regex validation, and hardware identity (`Serial`/`WWN`/capacity) re-checks before block writes.
-- **No Unattended Containment Without Explicit Consent**: Automatic process containment remains disabled unless explicitly selected by the user and requires canary modification, corroborating activity, and proven exclusive `cgroup v2` isolation.
+- **Ransomware Watch Pauses Programs Only by Choice**: A program is paused automatically only if the user selected it. The watch runs as the user, without elevated privileges, and never pauses desktop components. It is a safety net, not a guarantee: a few files change before it reacts, it works only while NodusGuard is running, it can miss programs that encrypt slowly, change only part of a file, or run as another user, and malware running as the same user could stop NodusGuard. Keep a copy on a disk that stays disconnected.
 
 ## Supported Versions
 
 | Version | Supported |
 |---|---|
-| `0.4.x` | Yes |
-| `< 0.4.0` | End-of-life (upgrade to the latest release) |
+| `0.5.x` | Yes |
+| `< 0.5.0` | End-of-life (upgrade to the latest release) |

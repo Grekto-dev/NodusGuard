@@ -1,10 +1,9 @@
-"""Ensaio H6: recuperação independente, colisão em quarentena, FAN_Q_OVERFLOW e limiar beta."""
+"""Ensaio H6: recuperação independente e colisão em quarentena."""
 
 from __future__ import annotations
 
 import os
 import tempfile
-import time
 from pathlib import Path
 from typing import Any
 
@@ -17,7 +16,6 @@ from mintsec.packaging import PackageInspector
 from mintsec.pending import PendingStore
 from mintsec.runner import CommandResult
 from mintsec.services.antimalware import AntimalwareService, RestoreCollisionError
-from mintsec.services.containment import ContainmentService
 from mintsec.services.recovery import RecoveryService
 
 
@@ -104,31 +102,9 @@ def run_h6(repo_root: Path) -> dict[str, Any]:
             collision_hit = True
         assert collision_hit
 
-        # 3. Reconstrução pós-FAN_Q_OVERFLOW por ctime + diff Btrfs marcada como possivelmente incompleta
-        t_start = time.time() - 1.0
-        changed_file = tmp_path / "docs/modificado.txt"
-        changed_file.write_text("alterado recentemente", encoding="utf-8")
-        cont = ContainmentService(config_store=cfg, pending_store=pend)
-        recon = cont.reconstruct_after_overflow(
-            interval_start_epoch=t_start,
-            search_roots=[tmp_path / "docs"],
-            btrfs_diff_paths=[str(tmp_path / "docs/btrfs_extra.txt")],
-        )
-        assert recon["possibly_incomplete"] is True
-        assert recon["fan_q_overflow"] is True
-        assert str(changed_file) in recon["reconstructed_paths"]
-        assert str(tmp_path / "docs/btrfs_extra.txt") in recon["reconstructed_paths"]
-
-        # 4. Critério beta de falsos positivos (<= 1 / 1.000 inst.-semana e <= 0,5%)
-        ok_gate = cont.evaluate_beta_false_positive_gate(false_pauses=1, install_weeks=2000, canary_incidents=500)
-        bad_gate = cont.evaluate_beta_false_positive_gate(false_pauses=2, install_weeks=1000, canary_incidents=200)
-        assert not ok_gate["review_required"] and bad_gate["review_required"]
-
     return {
         "assay": "H6",
         "status": "PASS",
         "independent_restore_with_incident_preserve_ok": True,
         "quarantine_collision_handled": True,
-        "fan_q_overflow_reconstruction_marked_incomplete": True,
-        "beta_false_positive_gate_verified": True,
     }

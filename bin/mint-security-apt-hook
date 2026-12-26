@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/python3 -I
 """Hook APT (Pre-Install-Pkgs e Post-Invoke) para revalidação de confiança por SHA-256."""
 
 from __future__ import annotations

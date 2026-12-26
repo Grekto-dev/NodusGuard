@@ -22,6 +22,8 @@ from mintsec_ui.widgets import (  # noqa: E402
     make_pill,
 )
 
+_MAX_GROUPS_SHOWN = 100
+_MAX_ITEMS_SHOWN = 20
 
 class NotificationsPage(Gtk.Box):
     """Página de notificações acessível pelo ícone de sino ao lado das configurações."""
@@ -186,11 +188,11 @@ class NotificationsPage(Gtk.Box):
             )
             self.pending_box.pack_start(empty, False, False, 0)
         else:
-            for app_key, items in grouped.items():
-                for dec in items:
+            for app_key, items in list(grouped.items())[:_MAX_GROUPS_SHOWN]:
+                for dec in items[:_MAX_ITEMS_SHOWN]:
                     card = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
                     card.get_style_context().add_class("mintsec-card")
-                    tone = "crit" if dec.kind == "paused_app" else "warn"
+                    tone = "crit" if dec.kind in ("paused_app", "damaged_documents", "backup_held") else "warn"
                     card.pack_start(
                         make_icon_chip(
                             MODULE_ICONS.get(dec.module_id, "security-medium-symbolic"),
@@ -217,7 +219,7 @@ class NotificationsPage(Gtk.Box):
                     info.pack_start(title_row, False, False, 0)
 
                     sub_lbl = Gtk.Label(
-                        label=f"{friendly_module_name(dec.module_id, dec.module_id)} · {app_key} · {localize_text(dec.evidence)} · {format_ui_datetime(dec.created_at)}",
+                        label=f"{friendly_module_name(dec.module_id, dec.module_id)} · {localize_text(app_key)} · {localize_text(dec.evidence)} · {format_ui_datetime(dec.created_at)}",
                         xalign=0.0,
                     )
                     sub_lbl.set_line_wrap(True)

@@ -10,6 +10,9 @@ import shutil
 import stat
 import tempfile
 import threading
+import time
+from bisect import bisect_left
+from collections import Counter
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from pathlib import Path
@@ -41,6 +44,7 @@ from mintsec.contracts import (
     read_json_safe,
     xdg_dir,
 )
+from mintsec.document_watch import MIN_DAMAGED
 from mintsec.formatting import display_path, format_bytes, now_iso, parse_timestamp
 from mintsec.incident import IncidentManager, PreservedItem
 from mintsec.restic_repo import (
@@ -52,6 +56,7 @@ from mintsec.restic_repo import (
     ResticRepository,
     SpaceEstimate,
     SpaceLimitReached,
+    SuspiciousChanges,
     WrongPassword,
     disk_reserve,
     folder_size,
@@ -65,6 +70,7 @@ from mintsec.restic_repo import (
     space_allowance,
 )
 from mintsec.runner import SubprocessRunner
+from mintsec.scrambled import became_scrambled, is_document
 from mintsec.secret_store import SecretStore
 from mintsec.services.base import ModuleService
 from mintsec.user_dirs import user_dirs
@@ -73,6 +79,9 @@ VALID_REPO_TYPES = {"local", "removable_offline", "append_only_remote"}
 _MAX_NAME_LENGTH = 60
 _SAMPLE_FILES = 20
 _SAMPLE_FILE_BYTES = 5 * 1024**2
+_MIN_DAMAGED_SHARE = 3  # com metade dos documentos perdida, menos arquivos já bastam para interromper
+_MAX_COMPARED_COPIES = 20
+_MAX_GROWTH_BYTES = 2048  # o que um arquivo cifrado costuma ter a mais que o original
 _MAX_INCLUDE_BYTES = 500_000  # o sistema limita o tamanho de uma linha de comando
 _SNAPSHOT_ID_RE = re.compile(r"^[0-9a-fA-F]{6,64}$")
 
@@ -122,6 +131,36 @@ def _validate_snapshot_id(snapshot_id: str) -> str:
 
 def _as_restic_shows(name: str) -> str:
     return re.sub(r"[\udc80-\udcff]", UNKNOWN_BYTE, name)
+
+
+def _match_damaged(scrambled: dict[str, int], stored: dict[str, int]) -> list[str]:
+    """Documentos de ``stored`` que se perderam, dados os arquivos embaralhados depois (caminho -> tamanho).
+
+    Um ransomware pode gravar com outro nome e apagar o original. Na mesma pasta, cada arquivo novo
+    embaralhado explica um documento sumido; em outra, só se o tamanho também bater.
+    """
+    shown = {_as_restic_shows(path): size for path, size in scrambled.items()}
+    damaged = [path for path in stored if path in shown]
+    new = {path: size for path, size in shown.items() if path not in stored}
+    if not new:
+        return damaged
+    gone = [path for path in stored if path not in shown and UNKNOWN_BYTE not in path and not os.path.lexists(path)]
+    by_folder = Counter(map(os.path.dirname, new))
+    left = []
+    for path in gone:
+        if by_folder[os.path.dirname(path)] > 0:
+            by_folder[os.path.dirname(path)] -= 1
+            damaged.append(path)
+        else:
+            left.append(path)
+    # Arquivos de programas ficam em pastas ocultas e mudam o tempo todo: bateriam por acaso
+    sizes = sorted(size for path, size in new.items() if by_folder[os.path.dirname(path)] > 0 and "/." not in path)
+    for path in sorted(left, key=stored.__getitem__):
+        at = bisect_left(sizes, stored[path])
+        if at < len(sizes) and sizes[at] <= stored[path] + _MAX_GROWTH_BYTES:
+            sizes.pop(at)
+            damaged.append(path)
+    return damaged
 
 
 def _came_back(stage: Path, path: str) -> bool:
@@ -253,6 +292,7 @@ class RecoveryService(ModuleService):
             "source_mounts": {},  # pasta -> ponto de montagem, na última cópia completa
             "last_complete_id": None,
             "last_backup_at": None,
+            "changes_accepted_at": None,  # até aqui, o usuário disse que as mudanças em massa são dele
             "last_backup_stats": None,
             "last_restore_test_at": None,
             "last_restore_test_result": None,
@@ -774,6 +814,59 @@ class RecoveryService(ModuleService):
             and not (state["skip_on_battery"] and on_battery())
         )
 
+    def _damaged_since_last_copy(
+        self, repo: ResticRepository, sources: SourceSelection, *, cancel_event: threading.Event | None
+    ) -> list[str]:
+        """Documentos guardados na última cópia completa que viraram dados ilegíveis; vazio se forem poucos."""
+        state = self._load_state()
+        ours = repo.snapshots(only_ours=True)
+        if not ours:
+            return []
+        complete = [s for s in ours if identity(s) == state["last_complete_id"]]
+        # Sem uma cópia completa conhecida, cada uma pode ter documentos que as outras não têm
+        previous = complete or ours[-_MAX_COMPARED_COPIES:]
+        # O relógio pode ter estado adiantado em um dos registros: vale o mais antigo
+        known = [parse_timestamp(str(s["time"])) for s in previous] + [parse_timestamp(state["last_backup_at"])]
+        since = min((at.timestamp() for at in known if at is not None), default=0.0)
+        accepted = parse_timestamp(state["changes_accepted_at"])
+        if accepted is not None and accepted.timestamp() <= time.time():
+            since = max(since, accepted.timestamp())
+        scrambled: dict[str, int] = {}
+
+        def _look(path: str, info: os.stat_result) -> None:
+            # O ctime muda em qualquer gravação e, ao contrário do mtime, um programa não consegue fixá-lo
+            if info.st_ctime >= since and became_scrambled(path):
+                scrambled[path] = info.st_size
+
+        # O arquivo embaralhado pode ter um nome que as regras do usuário deixam de fora da cópia
+        everything = replace(sources, file_types=[], patterns=[], max_file_bytes=0)
+        if analyze_usage(everything, cancel_event=cancel_event, on_file=_look, any_file_name=True) is None:
+            raise BackupCancelled("Cópia cancelada.")
+        if len(scrambled) < _MIN_DAMAGED_SHARE:
+            return []
+        stored: dict[str, int] = {}
+        for snapshot in previous:
+            stored |= {path: size for path, size in self._files_in(repo, str(snapshot["id"])) if is_document(path)}
+        damaged = _match_damaged(scrambled, stored)
+        enough = len(damaged) >= MIN_DAMAGED or (
+            len(damaged) >= _MIN_DAMAGED_SHARE and len(damaged) * 2 >= len(stored)
+        )
+        return damaged if enough else []
+
+    def _report_damage(self, problem: SuspiciousChanges) -> None:
+        for item in self.pending_store.list_open():
+            if item.kind == "backup_held":  # a lista mudou, e o usuário só pode reconhecer o que viu
+                self.pending_store.resolve(item.pending_id, resolution="updated")
+        self.pending_store.create(
+            kind="backup_held",
+            module_id="recovery",
+            title="Cópia interrompida para proteger seus arquivos",
+            summary=str(problem),
+            evidence=f"{len(problem.paths)} documentos deixaram de ser legíveis desde a última cópia",
+            affected_paths=problem.paths[:200],
+            metadata={"total": len(problem.paths)},
+        )
+
     def _make_room(
         self,
         repo: ResticRepository,
@@ -833,8 +926,12 @@ class RecoveryService(ModuleService):
         on_progress: Callable[[float], None] | None = None,
         cancel_event: threading.Event | None = None,
         initiated_by: str = "user",
+        accept_changes: int = 0,
     ) -> dict[str, Any]:
-        """Copia as pastas escolhidas sem passar do limite de espaço do usuário."""
+        """Copia as pastas escolhidas sem passar do limite de espaço do usuário.
+
+        ``accept_changes`` é quantos documentos embaralhados o usuário viu e reconheceu como mudança dele.
+        """
         actor = "suite" if initiated_by == "schedule" else "user"
         if not self._backup_lock.acquire(blocking=False):
             raise BackupError("Já há uma cópia em andamento.")
@@ -846,6 +943,12 @@ class RecoveryService(ModuleService):
             limit = self._limit_bytes()
             missing = self.missing_sources()
             sources = self._selection()
+            # Antes de abrir espaço: é ali que as versões boas seriam apagadas para guardar as ruins
+            damaged = self._damaged_since_last_copy(repo, sources, cancel_event=cancel_event)
+            if len(damaged) > accept_changes:
+                raise SuspiciousChanges(damaged)
+            if accept_changes:
+                self._update_state(changes_accepted_at=now_iso())
 
             def _estimate() -> SpaceEstimate:
                 return repo.estimate(sources, limit=limit, compression=compression, cancel_event=cancel_event)
@@ -897,6 +1000,8 @@ class RecoveryService(ModuleService):
                 "cleanup_error": cleanup_error,
             }
         except Exception as exc:
+            if isinstance(exc, SuspiciousChanges):
+                self._report_damage(exc)
             self.record_event(
                 action="Falha na cópia pessoal", reason=str(exc), confirmation_state="failed", actor=actor
             )
@@ -905,6 +1010,9 @@ class RecoveryService(ModuleService):
             self._backup_lock.release()
 
         self._update_repo_state(selected_repo, last_backup_stats=stats)
+        for item in self.pending_store.list_open():
+            if item.kind == "backup_held":
+                self.pending_store.resolve(item.pending_id, resolution="resolved")
         if missing:
             reason = f"Pastas não encontradas: {', '.join(map(display_path, missing))}"
         elif partial:
@@ -1069,7 +1177,11 @@ class RecoveryService(ModuleService):
         return next((s for s in reversed(snapshots) if s.ours), snapshots[-1])
 
     def _snapshot_files(self, snapshot_id: str, *, password: str) -> list[tuple[str, int]]:
-        res = self._repository(password).run("ls", "--json", _validate_snapshot_id(snapshot_id), timeout=600.0)
+        return self._files_in(self._repository(password), _validate_snapshot_id(snapshot_id))
+
+    @staticmethod
+    def _files_in(repo: ResticRepository, snapshot_id: str) -> list[tuple[str, int]]:
+        res = repo.run("ls", "--json", snapshot_id, timeout=600.0)
         if res.returncode != 0:
             raise BackupError(f"Falha ao listar arquivos do instantâneo: {res.stderr.strip()}")
         files: list[tuple[str, int]] = []
@@ -1197,7 +1309,15 @@ class RecoveryService(ModuleService):
                     kept = stage.rename(stage.with_name(stage.name.replace("incompleta", "com-erros")))
                     raise BackupError(f"A recuperação teve erros. O que voltou está em {kept}. Confira: {problems[0]}")
                 missing = [str(path) for path in paths if not _came_back(stage, str(path))]
-                _move_into(stage, dest)
+                try:
+                    _move_into(stage, dest)
+                except OSError as exc:
+                    # Na pasta há, por exemplo, um arquivo com o nome de uma pasta recuperada
+                    problem = f"{display_path(exc.filename2 or exc.filename or dest)}: {exc.strerror}"
+                    kept = stage.rename(stage.with_name(stage.name.replace("incompleta", "com-erros")))
+                    raise BackupError(
+                        f"A recuperação teve erros. O que voltou está em {kept}. Confira: {problem}"
+                    ) from exc
             finally:
                 _remove_tree(stage)
             if missing:

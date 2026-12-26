@@ -11,8 +11,16 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
-from mintsec.contracts import EventRecord, xdg_dir
+from mintsec.contracts import EventRecord, unreadable_copy, xdg_dir
 from mintsec.formatting import now_iso, storable_text
+
+
+def _details(text: str | None) -> dict:
+    try:
+        data = json.loads(text or "{}")
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 class HistoryStore:
@@ -26,7 +34,10 @@ class HistoryStore:
         self._query_cache_sig: tuple[int, int, int, int] | None = None
         self._query_cache: dict[tuple[Any, ...], tuple[EventRecord, ...]] = {}
         if self.enabled:
-            self._ensure_schema()
+            try:
+                self._ensure_schema()
+            except sqlite3.Error:
+                pass  # tenta de novo no próximo registro
 
     def _db_sig(self) -> tuple[int, int, int, int] | None:
         try:
@@ -82,6 +93,22 @@ class HistoryStore:
     def _ensure_schema(self) -> None:
         if self._schema_initialized and self.path.exists():
             return
+        try:
+            self._create_schema()
+        except sqlite3.OperationalError:
+            raise  # ocupado ou sem espaço: o arquivo pode estar íntegro
+        except sqlite3.DatabaseError:
+            self._start_over()
+
+    def _start_over(self) -> None:
+        """Guarda um banco corrompido com outro nome e começa um novo."""
+        os.replace(self.path, unreadable_copy(self.path))
+        for suffix in ("-wal", "-shm"):
+            Path(f"{self.path}{suffix}").unlink(missing_ok=True)
+        self._invalidate_query_cache()
+        self._create_schema()
+
+    def _create_schema(self) -> None:
         with self._connect(configure_wal=True) as conn:
             conn.execute(
                 """
@@ -135,10 +162,12 @@ class HistoryStore:
         details: dict | None = None,
         timestamp: str | None = None,
     ) -> EventRecord | None:
-        """Registra um evento se o histórico opcional estiver habilitado."""
+        """Registra um evento se o histórico opcional estiver habilitado.
+
+        O histórico é acessório: se não puder gravar, a ação registrada segue valendo.
+        """
         if not self.enabled:
             return None
-        self._ensure_schema()
         event = EventRecord(
             event_id=str(uuid.uuid4()),
             module_id=module_id,
@@ -153,6 +182,21 @@ class HistoryStore:
             revert_action=revert_action,
             details=dict(details or {}),
         )
+        try:
+            self._ensure_schema()
+            try:
+                self._insert(event)
+            except sqlite3.OperationalError:
+                raise
+            except sqlite3.DatabaseError:
+                self._start_over()
+                self._insert(event)
+        except (sqlite3.Error, OSError):
+            return None
+        self._invalidate_query_cache()
+        return event
+
+    def _insert(self, event: EventRecord) -> None:
         with self._connect() as conn:
             conn.execute(
                 """
@@ -177,8 +221,6 @@ class HistoryStore:
                     storable_text(json.dumps(event.details, ensure_ascii=False)),
                 ),
             )
-        self._invalidate_query_cache()
-        return event
 
     def query(
         self,
@@ -238,8 +280,11 @@ class HistoryStore:
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         sql = f"SELECT * FROM events {where_sql} ORDER BY timestamp DESC LIMIT ?"
         params.append(safe_limit)
-        with self._connect(readonly=True) as conn:
-            rows = conn.execute(sql, params).fetchall()
+        try:
+            with self._connect(readonly=True) as conn:
+                rows = conn.execute(sql, params).fetchall()
+        except sqlite3.Error:
+            return []  # ocupado ou corrompido; o próximo registro recupera o arquivo
         records = [
             EventRecord(
                 event_id=row["event_id"],
@@ -253,7 +298,7 @@ class HistoryStore:
                 app_name=row["app_name"],
                 reversible=bool(row["reversible"]),
                 revert_action=row["revert_action"],
-                details=json.loads(row["details_json"] or "{}"),
+                details=_details(row["details_json"]),
             )
             for row in rows
         ]

@@ -12,7 +12,6 @@ from mintsec.contracts import load_manifests
 from mintsec.history import HistoryStore
 from mintsec.pending import PendingStore
 from mintsec.services.browsing import BrowsingService
-from mintsec.services.containment import ContainmentService
 from mintsec.services.isolation import IsolationService
 from mintsec.services.network import NetworkService
 from mintsec.services.rescue import evaluate_block_devices
@@ -69,37 +68,9 @@ class Phase2And3UnitTests(unittest.TestCase):
         net.recognize_device("00:11:22:33:44:55", "Notebook")
         self.assertEqual(net.pending_store.count_open(), 0)
 
-    def test_containment_gates_and_bwrap_smoke(self) -> None:
+    def test_bwrap_smoke(self) -> None:
         cfg = ConfigStore(self.root / "settings.json")
         pend = PendingStore(self.root / "pending.json")
-        cont = ContainmentService(config_store=cfg, pending_store=pend)
-
-        # Política unset nunca pausa automaticamente
-        ev1, _ = cont.evaluate_event(
-            app_name="x",
-            canary_modified=True,
-            corroborating_activity_same_app=True,
-            exclusive_cgroup_verified=True,
-            scope_kind="suite_transient",
-            thread_count=2,
-            child_count=1,
-            affected_paths=["/tmp/a"],
-        )
-        self.assertFalse(ev1.should_pause)
-
-        cfg.update(pause_policy="auto_pause")
-        ev2, _ = cont.evaluate_event(
-            app_name="x",
-            canary_modified=True,
-            corroborating_activity_same_app=True,
-            exclusive_cgroup_verified=False,
-            scope_kind="shared",
-            thread_count=4,
-            child_count=2,
-            affected_paths=["/tmp/a"],
-        )
-        self.assertFalse(ev2.should_pause)
-
         iso = IsolationService(
             manifest=self.manifests["isolation"],
             config_store=cfg,

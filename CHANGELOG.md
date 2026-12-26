@@ -7,8 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-26
+
+### Added
+- **Ransomware watch**: while NodusGuard is open, it follows your personal and backed-up folders and warns you when several documents turn into unreadable data in a row. If you choose **Pause the program and alert** in Settings, the program responsible is paused, and you decide whether to resume or close it.
+- **Backups protect your good copies**: if several documents became unreadable since the last copy, the backup stops before copying anything or deleting older copies, and asks you what to do. Renaming the files or moving them to another folder does not get around this.
+
+### Changed
+- **Lighter in the background**: NodusGuard no longer loads Python add-ons from your user folder, which could more than double its memory use and was also a security risk. The Home animation now rests after a few seconds, automatic scans use a single ClamAV process, and long tasks give way to whatever you are doing.
+
+### Security
+- **Archives that ClamAV could not fully read were reported as clean**: password-protected, deeply nested, very large, or unusual ZIP files are now listed as not verified.
+- **A disk removed during a scan was reported as clean**: the scan is now marked as incomplete.
+- Quarantine only takes the exact file that was detected. Before, another file could be moved if a folder in its path had been replaced by a link. If the move cannot be recorded, the file goes back to its place.
+- A small package of files with very long names could make NodusGuard's own data too large to be read, which stopped automatic tasks until a file was deleted by hand.
+
 ### Fixed
+- **The automatic pause offered during setup never worked**: nothing in the app triggered it. It has been replaced by the ransomware watch above. If you had chosen it, your choice still applies.
 - An error in a single item during a restore, such as a link that the destination disk does not support, no longer discards everything else that was recovered. The recovered files are kept in a separate folder, and the error is shown.
+- NodusGuard starts normally when its history or settings data is damaged. The unreadable file is kept with the `.ilegivel` suffix, and quarantined files return to the list.
+- Thousands of detections no longer freeze the window. Scan results show the first 50 and how many more there are.
+- Downloads in folders with more than 500 subfolders are now watched, up to 5,000. A notice appears if there are more.
+- The session agent no longer ignores every pending alert when a file name is not valid UTF-8.
 
 ## [0.4.1] - 2026-12-25
 

@@ -15,6 +15,9 @@ from gi.repository import Gdk, GLib, Gtk  # noqa: E402
 
 from mintsec_ui.i18n import get_language, tr  # noqa: E402
 
+_MOTION_SECONDS = 8.0  # depois disso a animação descansa até a tela ser reaberta ou o estado mudar
+_REST_PHASE = 0.18
+
 
 def format_eta(seconds: int | None, *, lang: str | None = None) -> str:
     """Formata tempo restante estimado (ETA) de forma legível em inglês ou português."""
@@ -60,7 +63,7 @@ def _draw_shield_path(ctx: cairo.Context, cx: float, cy: float, r: float) -> Non
 
 
 class ProtectionStatusCanvas(Gtk.DrawingArea):
-    """Canvas Cairo vetorial (~24 FPS, zero alocações) para o Hero da página inicial."""
+    """Canvas Cairo vetorial (15 FPS por alguns segundos, depois parado) para o Hero da página inicial."""
 
     _GREEN_RGB = (0.06, 0.72, 0.50)  # Esmeralda vivo (#10B981)
     _RED_RGB = (0.93, 0.27, 0.27)    # Vermelho alerta (#EF4444)
@@ -88,7 +91,9 @@ class ProtectionStatusCanvas(Gtk.DrawingArea):
         self.set_halign(Gtk.Align.CENTER)
 
         self.connect("draw", self._on_draw)
-        self.connect("map", lambda *_: self._sync_timer())
+        self._resting = False
+        self._awake_since = time.monotonic()
+        self.connect("map", self._on_map)
         self.connect("unmap", lambda *_: self._stop_timer())
         self.connect("hierarchy-changed", self._on_hierarchy_changed)
         self.connect("destroy", self._on_destroy)
@@ -96,6 +101,10 @@ class ProtectionStatusCanvas(Gtk.DrawingArea):
         settings = Gtk.Settings.get_default()
         if settings is not None:
             self._settings_sig = settings.connect("notify::gtk-enable-animations", lambda *_: self._on_anim_pref_changed())
+
+    def _on_map(self, *_args: object) -> None:
+        self._wake()
+        self._sync_timer()
 
     def _disconnect_toplevel_state(self) -> None:
         if self._toplevel_win is not None and self._win_state_sig is not None:
@@ -161,6 +170,8 @@ class ProtectionStatusCanvas(Gtk.DrawingArea):
 
     def set_active_page(self, active: bool) -> None:
         """Pausa o ticker imediatamente fora da página Início para poupar CPU/GPU."""
+        if active and not self._active_page:
+            self._wake()
         self._active_page = bool(active)
         if self._active_page:
             self._sync_timer()
@@ -177,12 +188,18 @@ class ProtectionStatusCanvas(Gtk.DrawingArea):
         if not _animations_enabled():
             self._blend_red = target
         if changed:
+            self._wake()
             self._sync_timer()
             self.queue_draw()
 
+    def _wake(self) -> None:
+        self._resting = False
+        self._awake_since = time.monotonic()
+
     def _should_animate(self) -> bool:
         return (
-            self._active_page
+            not self._resting
+            and self._active_page
             and self.get_mapped()
             and not self._window_minimized
             and not self._high_contrast
@@ -220,7 +237,11 @@ class ProtectionStatusCanvas(Gtk.DrawingArea):
         self._last_tick = now
 
         speed = 0.42 if self._health == "ok" else 0.72
+        previous = self._phase
         self._phase = (self._phase + dt * speed) % 1.0
+        if now - self._awake_since > _MOTION_SECONDS and previous < _REST_PHASE <= self._phase:
+            self._phase = _REST_PHASE
+            self._resting = True  # animar sem parar acordaria o PC 15 vezes por segundo
 
         # Interpolação suave de cor verde <-> vermelho (~0.35s)
         if abs(self._blend_red - self._target_red) > 0.004:
@@ -271,7 +292,7 @@ class ProtectionStatusCanvas(Gtk.DrawingArea):
         b = _lerp(self._GREEN_RGB[2], self._RED_RGB[2], t)
 
         anim_on = _animations_enabled() and not self._high_contrast
-        phase = self._phase if anim_on else 0.18
+        phase = self._phase if anim_on else _REST_PHASE
 
         # 1. Brilho radial em superfície cacheada (zero alocação de gradiente no idle)
         ctx.set_source_surface(self._get_glow_surface(w, h, t), 0.0, 0.0)

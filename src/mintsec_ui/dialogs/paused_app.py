@@ -12,9 +12,10 @@ from gi.repository import Gtk  # noqa: E402
 from mintsec.formatting import display_path  # noqa: E402
 from mintsec.contracts import PendingDecision  # noqa: E402
 from mintsec.services.catalog import SuiteController  # noqa: E402
+from mintsec.services.containment import ContainmentError  # noqa: E402
 from mintsec_ui.a11y import set_accessible  # noqa: E402
 from mintsec_ui.dialogs.confirm import ask_action_confirmation  # noqa: E402
-from mintsec_ui.i18n import tr  # noqa: E402
+from mintsec_ui.i18n import localize_text, tr  # noqa: E402
 
 
 class PausedAppDialog(Gtk.Dialog):
@@ -30,7 +31,7 @@ class PausedAppDialog(Gtk.Dialog):
         on_state_changed: Callable[[], None] | None = None,
     ) -> None:
         super().__init__(
-            title=tr("paused.title", app=decision.app_name or tr("paused.proc_fallback")),
+            title=tr("paused.title", app=localize_text(decision.app_name) or tr("paused.proc_fallback")),
             transient_for=parent,
             modal=True,
         )
@@ -51,7 +52,7 @@ class PausedAppDialog(Gtk.Dialog):
         content.set_margin_start(18)
         content.set_margin_end(18)
 
-        app_display = decision.app_name or tr("paused.app_fallback")
+        app_display = localize_text(decision.app_name) or tr("paused.app_fallback")
         title_lbl = Gtk.Label(
             label=tr("paused.headline", app=app_display),
             xalign=0.0,
@@ -61,7 +62,7 @@ class PausedAppDialog(Gtk.Dialog):
         content.pack_start(title_lbl, False, False, 0)
 
         info_lbl = Gtk.Label(
-            label=tr("paused.info", summary=decision.summary, evidence=decision.evidence),
+            label=tr("paused.info", summary=localize_text(decision.summary), evidence=localize_text(decision.evidence)),
             xalign=0.0,
         )
         info_lbl.set_line_wrap(True)
@@ -157,13 +158,22 @@ class PausedAppDialog(Gtk.Dialog):
         self.last_outcome = "kept_paused"
         self.response(Gtk.ResponseType.CLOSE)
 
+    def _apply(self, action: str) -> bool:
+        try:
+            self.controller.apply_paused_app_decision(self.decision.pending_id, action)
+        except ContainmentError as exc:
+            self.status_banner.set_text(localize_text(str(exc)))
+            self.status_banner.show()
+            return False
+        return True
+
     def _on_resume(self, *_args: object) -> None:
         ok = ask_action_confirmation(
             self,
             title=tr("paused.resume_confirm_title"),
-            summary=tr("paused.resume_confirm_summary", app=self.decision.app_name or tr("paused.app_obj_fallback")),
+            summary=tr("paused.resume_confirm_summary", app=localize_text(self.decision.app_name) or tr("paused.app_obj_fallback")),
             actor=tr("paused.confirm_actor"),
-            evidence=self.decision.evidence,
+            evidence=localize_text(self.decision.evidence),
             confirm_label=tr("paused.resume_btn"),
             confirm_effect=tr("paused.resume_confirm_effect"),
             cancel_label=tr("paused.keep_btn"),
@@ -171,11 +181,8 @@ class PausedAppDialog(Gtk.Dialog):
         )
         if not ok:
             return
-        self.controller.apply_paused_app_decision(
-            self.decision.pending_id,
-            "resume",
-            service_confirmed=True,
-        )
+        if not self._apply("resume"):
+            return
         self.last_outcome = "resumed"
         self.status_banner.set_text(tr("paused.resumed_banner"))
         self.status_banner.show()
@@ -184,13 +191,13 @@ class PausedAppDialog(Gtk.Dialog):
         self.response(Gtk.ResponseType.OK)
 
     def _on_terminate(self, *_args: object) -> None:
-        app_display = self.decision.app_name or tr("paused.app_obj_fallback")
+        app_display = localize_text(self.decision.app_name) or tr("paused.app_obj_fallback")
         ok = ask_action_confirmation(
             self,
             title=tr("paused.term_confirm_title", app=app_display),
             summary=tr("paused.term_confirm_summary", app=app_display),
             actor=tr("paused.confirm_actor"),
-            evidence=self.decision.evidence,
+            evidence=localize_text(self.decision.evidence),
             confirm_label=tr("paused.term_confirm_label", app=app_display),
             confirm_effect=tr("paused.term_confirm_effect"),
             cancel_label=tr("paused.keep_btn"),
@@ -199,11 +206,8 @@ class PausedAppDialog(Gtk.Dialog):
         )
         if not ok:
             return
-        self.controller.apply_paused_app_decision(
-            self.decision.pending_id,
-            "terminate",
-            service_confirmed=True,
-        )
+        if not self._apply("terminate"):
+            return
         self.last_outcome = "terminated"
         self.status_banner.set_text(tr("paused.terminated_banner"))
         self.status_banner.show()

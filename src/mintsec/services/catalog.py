@@ -172,6 +172,7 @@ class SuiteController:
         self.containment = ContainmentService(
             config_store=self.config_store,
             pending_store=self.pending_store,
+            history_store=self.history_store,
         )
         self.network = NetworkService(
             manifest=self.manifests["network"],
@@ -930,6 +931,17 @@ class SuiteController:
                 primary_cta_target=target.pending_id,
             )
 
+        damaged = [p for p in open_pending if p.kind in ("damaged_documents", "backup_held")]
+        if damaged:
+            return HomeVerdict(
+                headline=damaged[0].title,
+                evidence_text=damaged[0].evidence,
+                severity="critical",
+                primary_cta_label="Revisar pendências",
+                primary_cta_action="review_pending",
+                primary_cta_target=damaged[0].pending_id,
+            )
+
         # 2. Outras pendências abertas
         if open_pending:
             first = open_pending[0]
@@ -1086,10 +1098,8 @@ class SuiteController:
         self,
         pending_id: str,
         action: str,
-        *,
-        service_confirmed: bool = True,
     ) -> PendingDecision | None:
-        """Executa decisão em aplicativo pausado atualizando estado só após confirmação."""
+        """Executa a decisão sobre um aplicativo pausado; a pendência só muda se ela der certo."""
         item = self.pending_store.get(pending_id)
         if item is None:
             return None
@@ -1097,8 +1107,7 @@ class SuiteController:
             # Fechar ou manter pausado preserva a pausa e a pendência aberta no sino
             return item
         if action == "resume":
-            if not service_confirmed:
-                raise RuntimeError("Serviço não confirmou a retomada do processo.")
+            self.containment.resume(item)
             resolved = self.pending_store.resolve(pending_id, resolution="resumed")
             self.history_store.record(
                 module_id="recovery",
@@ -1111,8 +1120,7 @@ class SuiteController:
             )
             return resolved
         if action == "terminate":
-            if not service_confirmed:
-                raise RuntimeError("Serviço não confirmou o encerramento do processo.")
+            self.containment.terminate(item)
             resolved = self.pending_store.resolve(pending_id, resolution="terminated")
             self.history_store.record(
                 module_id="recovery",

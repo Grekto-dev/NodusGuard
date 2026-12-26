@@ -59,6 +59,17 @@ class WrongPassword(BackupError):
     pass
 
 
+class SuspiciousChanges(BackupError):
+    """Muitos documentos viraram dados ilegíveis desde a última cópia; nada foi gravado nem apagado."""
+
+    def __init__(self, paths: list[str]) -> None:
+        super().__init__(
+            f"{len(paths)} documentos parecem embaralhados, como depois de um ransomware. "
+            "Nada foi copiado, e as cópias antigas foram mantidas."
+        )
+        self.paths = paths
+
+
 class SpaceLimitReached(BackupError):
     """A cópia não cabe no limite escolhido; nada ficou gravado."""
 

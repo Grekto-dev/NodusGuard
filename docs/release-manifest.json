@@ -1,5 +1,5 @@
 {
-  "suite_version": "0.4.1",
+  "suite_version": "0.5.0",
   "target_base": "Linux Mint 22.3 (Ubuntu 24.04)",
   "kernel": "7.0.0-43-generic",
   "approved_features": [
@@ -50,7 +50,6 @@
           "ok": true
         }
       },
-      "containment_policy_gates_ok": true,
       "kvm_live_kernel_test": {
         "executed": true,
         "ok": true,
@@ -110,9 +109,7 @@
       "assay": "H6",
       "status": "PASS",
       "independent_restore_with_incident_preserve_ok": true,
-      "quarantine_collision_handled": true,
-      "fan_q_overflow_reconstruction_marked_incomplete": true,
-      "beta_false_positive_gate_verified": true
+      "quarantine_collision_handled": true
     },
     "H7": {
       "assay": "H7",

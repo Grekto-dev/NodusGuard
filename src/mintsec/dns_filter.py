@@ -28,7 +28,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import urllib.request
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime
@@ -185,6 +184,8 @@ def _read_json(path: Path, default: Any) -> Any:
 
 
 def _download(url: str) -> str:
+    import urllib.request  # só quando há rede a usar: carrega vários MB
+
     request = urllib.request.Request(url, headers={"User-Agent": "NodusGuard"})
     with urllib.request.urlopen(request, timeout=60) as response:  # noqa: S310 - endereços fixos https
         data = response.read(_MAX_LIST_BYTES + 1)

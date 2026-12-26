@@ -365,22 +365,33 @@ def _is_tagged_cache(folder: str) -> bool:
 
 
 def analyze_usage(
-    selection: SourceSelection, *, cancel_event: threading.Event | None = None, top: int = 12
+    selection: SourceSelection,
+    *,
+    cancel_event: threading.Event | None = None,
+    top: int = 12,
+    on_file: Callable[[str, os.stat_result], None] = lambda _path, _info: None,
+    any_file_name: bool = False,
 ) -> UsageReport | None:
-    """Percorre o que seria copiado, com as mesmas regras do restic; None se cancelado."""
+    """Percorre o que seria copiado, com as mesmas regras do restic; None se cancelado.
+
+    ``on_file`` recebe cada arquivo que entraria na cópia. Com ``any_file_name``, as regras de nome só
+    valem para pastas, e ele recebe também os arquivos que elas deixariam de fora.
+    """
     report = UsageReport()
     totals: dict[str, int] = {}
     parents: dict[str, str | None] = {}
     largest: list[tuple[int, str]] = []
     excluded = set(selection.excluded)
 
-    def _count(path: str, size: int, folder: str | None) -> None:
+    def _count(path: str, info: os.stat_result, folder: str | None) -> None:
+        size = info.st_size
         if 0 < selection.max_file_bytes < size:
             report.left_out_files += 1
             report.left_out_bytes += size
             return
         report.files += 1
         report.total_bytes += size
+        on_file(path, info)
         kind = _TYPE_BY_EXTENSION.get(os.path.splitext(path)[1][1:].lower(), "other")
         report.by_type[kind] = report.by_type.get(kind, 0) + size
         if folder is not None:
@@ -404,7 +415,7 @@ def analyze_usage(
             stack.append(root)
             parents[root], totals[root] = None, 0
         elif stat.S_ISREG(root_stat.st_mode):
-            _count(root, root_stat.st_size, None)
+            _count(root, root_stat, None)
         while stack:
             if cancel_event is not None and cancel_event.is_set():
                 return None
@@ -425,7 +436,7 @@ def analyze_usage(
                     info = entry.stat(follow_symlinks=False)
                 except OSError:
                     continue
-                if selection.leaves_out(entry.name):
+                if (is_dir or not any_file_name) and selection.leaves_out(entry.name):
                     if stat.S_ISREG(info.st_mode):
                         report.left_out_files += 1
                         report.left_out_bytes += info.st_size
@@ -434,7 +445,7 @@ def analyze_usage(
                         parents[entry.path], totals[entry.path] = folder, 0
                         stack.append(entry.path)
                 elif stat.S_ISREG(info.st_mode):
-                    _count(entry.path, info.st_size, folder)
+                    _count(entry.path, info, folder)
         report.by_root[root] = report.total_bytes - before
 
     # Os filhos entram no dicionário depois dos pais: de trás para a frente, cada soma já está completa

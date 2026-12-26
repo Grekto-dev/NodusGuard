@@ -31,6 +31,8 @@ from mintsec_ui.widgets import (  # noqa: E402
     make_pill,
 )
 
+_MAX_FINDINGS_SHOWN = 50
+
 
 def summarize_scan_result(result: ScanResult) -> str:
     """Resumo de uma linha usado na página, no banner e nos logs."""
@@ -45,9 +47,9 @@ def summarize_scan_result(result: ScanResult) -> str:
             "scans.done_incremental_status",
             items=result.items_scanned,
             unchanged=result.items_unchanged,
-            detections=len(result.detections),
+            detections=result.detections_count,
         )
-    return tr("scans.done_status", items=result.items_scanned, detections=len(result.detections))
+    return tr("scans.done_status", items=result.items_scanned, detections=result.detections_count)
 
 
 class ScansPage(Gtk.Box):
@@ -962,7 +964,7 @@ class ScansPage(Gtk.Box):
             self.result_box.pack_start(unv_btn, False, False, 0)
             self.result_box.pack_start(unv_list, False, False, 0)
 
-        for finding in result.detections:
+        for finding in result.detections[:_MAX_FINDINGS_SHOWN]:
             card = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
             card.get_style_context().add_class("mintsec-card")
             card.pack_start(make_icon_chip("security-low-symbolic", pixel_size=18, tone="crit"), False, False, 0)
@@ -982,6 +984,12 @@ class ScansPage(Gtk.Box):
             card.pack_start(lbl, True, True, 0)
             card.pack_start(rev_btn, False, False, 0)
             self.result_box.pack_start(card, False, False, 0)
+        hidden = result.detections_count - _MAX_FINDINGS_SHOWN
+        if hidden > 0:
+            more = Gtk.Label(label=tr("scans.more_findings", count=hidden), xalign=0.0)
+            more.set_line_wrap(True)
+            more.get_style_context().add_class("mintsec-muted")
+            self.result_box.pack_start(more, False, False, 0)
 
         self.result_box.show_all()
 
@@ -991,12 +999,17 @@ class ScansPage(Gtk.Box):
             file_path=display_path(finding.path),
             detection_name=finding.detection_name,
         ):
-            self.app_window.controller.antimalware.quarantine_file(
-                finding.path,
-                detection_name=finding.detection_name,
-                confirmed=True,
-                pending_id=finding.pending_id,
-            )
+            try:
+                self.app_window.controller.antimalware.quarantine_file(
+                    finding.path,
+                    detection_name=finding.detection_name,
+                    confirmed=True,
+                    pending_id=finding.pending_id,
+                    identity=finding.identity,
+                )
+            except (OSError, ValueError) as exc:
+                self.app_window.show_error(exc, operation=tr("quar.confirm_title"))
+                return
             self.select_tab("quarantine")
             self.app_window.refresh_all(force=False)
 

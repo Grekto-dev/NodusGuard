@@ -12,7 +12,7 @@ NodusGuard is a modular, open-source security suite targeting Linux Mint 22.x (U
    - Framed protobuf Unix-socket client with automatic reconnect, SHA-256 verification cache keyed by `(dev, ino, ctime_ns, size)` (`p95 < 5 ms`), root-owned path-chain validation up to `/`, and `DPkg::Pre-Install-Pkgs` / `DPkg::Post-Invoke` trust revalidation hooks.
 4. **Hardened Native C11 Helpers (`helpers/`)**:
    - `mintsec-netmon`: local ARP/DHCP observer scoped with `CAP_NET_RAW`.
-   - `mintsec-containment`: `FAN_OPEN_EXEC_PERM` loop (`FAN_CLOEXEC`, `200 ms` budget, `FAN_Q_OVERFLOW` awareness), `inotify` canary watcher, `cgroup v2` freezer controller (`frozen 1` / `populated 0`), and `sd_notify` watchdog heartbeat (`WatchdogSec=5s`).
+   - `mintsec-containment`: `FAN_OPEN_EXEC_PERM` loop (`FAN_CLOEXEC`, `200 ms` budget, `FAN_Q_OVERFLOW` awareness), `inotify` canary watcher, `cgroup v2` freezer controller (`frozen 1` / `populated 0`), and `sd_notify` watchdog heartbeat (`WatchdogSec=5s`). This helper is a prototype: it is packaged and self-tested, but nothing in the app starts it.
 5. **Offline Rescue & Isolated Session Launcher (`scripts/build_rescue_iso.py`, `bin/mint-security-bank-mode`)**:
    - Hybrid BIOS + UEFI rescue ISO builder via `grub-mkrescue` with read-only root mount and an experimental separate-session launcher for Bank Mode.
 6. **Rust Session Agent (`agent/`)**:
@@ -29,6 +29,13 @@ NodusGuard is a modular, open-source security suite targeting Linux Mint 22.x (U
 `mintsec/backup_plan.py` defines what goes into a backup: folders, exclusions, file types, name rules, and the recommended and manual modes. The same rules feed both `restic` and the "What takes up space" analysis. Links to folders elsewhere are followed only when the link itself is checked; otherwise they are reported.
 
 Names and pins are stored as `restic` tags, so they survive a reinstall. Pinned copies are never removed by automatic cleanup. Cleanup repacks in steps sized to the free space, so it also works on a nearly full disk. Restores go to a temporary subfolder first and are moved into place only when complete.
+
+## Ransomware Watch
+
+`mintsec/scrambled.py` recognizes a document whose content became random-looking data: the first bytes no longer match its extension, and their entropy is that of encrypted data. It also counts documents that disappeared while a scrambled file with another name showed up.
+
+- **Live** (`document_watch.py`, `services/containment.py`): one thread follows the personal and backed-up folders with `inotify`. Five damaged documents within two minutes raise an alert. To find the program, the thread samples which of the user's processes have files open for writing in `/proc` and matches them by inode. If the user chose automatic pausing and a program was seen writing the damaged files, it and the processes it started receive `SIGSTOP` through a pidfd. If the pause cannot be recorded, it is undone. Settings shows whether the watch is running, partial (more folders than the system allows), or could not start.
+- **Before each backup** (`RecoveryService._damaged_since_last_copy`): files changed since the last complete copy go through the same test. If five or more documents that exist in that copy are now unreadable (or three, when that is at least half of them), including those replaced by a scrambled file with another name or in another folder, the backup stops before any old copy is deleted, and the user decides.
 
 ## Core Commands
 

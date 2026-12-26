@@ -399,6 +399,7 @@ class SettingsPage(Gtk.Box):
             self.policy_combo,
             (
                 ("unset", tr("settings.policy_unset")),
+                ("off", tr("settings.policy_off")),
                 ("alert_only", tr("settings.policy_alert")),
                 ("auto_pause", tr("settings.policy_pause")),
             ),
@@ -629,7 +630,7 @@ class SettingsPage(Gtk.Box):
             self._extra_exp.set_label(tr("settings.extra_expander"))
             set_accessible(self._extra_exp, tr("settings.extra_expander"), tr("settings.extra_expander_desc"))
             self._pol_title_lbl.set_text(tr("settings.policy_title"))
-            self._pol_sub_lbl.set_text(tr("settings.policy_sub"))
+            self._refresh_watch_status()
             set_accessible(self.policy_combo, tr("settings.policy_a11y"), tr("settings.policy_desc"))
 
             self.chk_history.set_label(tr("settings.chk_history"))
@@ -694,7 +695,12 @@ class SettingsPage(Gtk.Box):
         self._populate_about()
         self._about_lang = lang
 
+    def _refresh_watch_status(self) -> None:
+        status = tr(self.app_window.document_watch_status())
+        self._pol_sub_lbl.set_text(f"{tr('settings.policy_sub')}\n{status}")
+
     def refresh(self, statuses: dict[str, Any] | None = None) -> None:
+        self._refresh_watch_status()
         self._loading = True
         try:
             cfg = self.app_window.controller.config_store.load()
@@ -763,6 +769,9 @@ class SettingsPage(Gtk.Box):
             history_enabled=self.chk_history.get_active(),
             default_scan_post_action=new_post_scan,
         )
+        if self.app_window.controller.is_live_host_runner:
+            self.app_window.sync_document_watcher()  # vale na hora, sem esperar a próxima conferência
+        self._refresh_watch_status()
         if hasattr(self.app_window, "apply_titlebar_preference"):
             self.app_window.apply_titlebar_preference(use_sys_tb)
         if hasattr(self.app_window, "scans_page"):

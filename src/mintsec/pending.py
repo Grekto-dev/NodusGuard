@@ -14,6 +14,10 @@ from mintsec.contracts import PendingDecision, atomic_write_json, ensure_private
 from mintsec.formatting import now_iso
 
 
+def new_decision(**fields: Any) -> PendingDecision:
+    return PendingDecision(pending_id=str(uuid.uuid4()), created_at=now_iso(), **fields)
+
+
 class PendingStore:
     """Gerencia pendências abertas em JSON atômico para o painel e o agente."""
 
@@ -50,8 +54,13 @@ class PendingStore:
             if self._cached_sig == sig and self._cached_items is not None:
                 return [PendingDecision.from_dict(item) for item in self._cached_items]
         raw = read_json_safe(self.path, default={"version": 1, "items": []})
-        raw_items = list(raw.get("items", []))
-        decisions = [PendingDecision.from_dict(item) for item in raw_items]
+        raw_items = raw.get("items", [])
+        decisions = []
+        for item in raw_items if isinstance(raw_items, list) else []:
+            try:
+                decisions.append(PendingDecision.from_dict(item))
+            except (KeyError, TypeError, ValueError):
+                continue  # um item estragado não pode esconder os demais
         with self._lock:
             self._cached_sig = self._file_sig()
             self._cached_items = [d.to_dict() for d in decisions] if self._cached_sig is not None else None
@@ -71,29 +80,42 @@ class PendingStore:
 
     def add(self, decision: PendingDecision, group_repeated: bool = True) -> PendingDecision:
         """Adiciona uma pendência ou agrupa repetição aberta do mesmo aplicativo."""
+        return self.add_all([decision], group_repeated=group_repeated)[0]
+
+    def add_all(self, decisions: list[PendingDecision], *, group_repeated: bool = True) -> list[PendingDecision]:
+        """Adiciona várias pendências numa gravação só."""
         with self._exclusive() as items:
-            if group_repeated and decision.app_name:
-                for existing in items:
-                    if (
-                        existing.status == "open"
-                        and existing.kind == decision.kind
-                        and existing.module_id == decision.module_id
-                        and existing.app_name == decision.app_name
-                    ):
-                        existing.occurrences += 1
-                        existing.evidence = decision.evidence
-                        existing.summary = decision.summary
-                        existing.fan_q_overflow = existing.fan_q_overflow or decision.fan_q_overflow
-                        for path in decision.affected_paths:
-                            if path not in existing.affected_paths:
-                                existing.affected_paths.append(path)
-                                existing.metadata.pop("notified", None)  # arquivo novo, aviso novo
-                        existing.metadata.update(decision.metadata)
-                        self._save_all(items)
-                        return existing
-            items.append(decision)
+            added = [self._merge_or_append(items, decision, group_repeated) for decision in decisions]
             self._save_all(items)
-            return decision
+            return added
+
+    @staticmethod
+    def _merge_or_append(
+        items: list[PendingDecision], decision: PendingDecision, group_repeated: bool
+    ) -> PendingDecision:
+        if group_repeated and decision.app_name:
+            for existing in items:
+                if (
+                    existing.status == "open"
+                    and existing.kind == decision.kind
+                    and existing.module_id == decision.module_id
+                    and existing.app_name == decision.app_name
+                ):
+                    existing.occurrences += 1
+                    existing.evidence = decision.evidence
+                    existing.summary = decision.summary
+                    existing.fan_q_overflow = existing.fan_q_overflow or decision.fan_q_overflow
+                    for path in decision.affected_paths:
+                        if path not in existing.affected_paths:
+                            existing.affected_paths.append(path)
+                            existing.metadata.pop("notified", None)  # arquivo novo, aviso novo
+                    for key, value in decision.metadata.items():
+                        old = existing.metadata.get(key)
+                        both = isinstance(value, dict) and isinstance(old, dict)
+                        existing.metadata[key] = {**old, **value} if both else value
+                    return existing
+        items.append(decision)
+        return decision
 
     def create(
         self,
@@ -112,16 +134,13 @@ class PendingStore:
         group_repeated: bool = True,
     ) -> PendingDecision:
         """Cria e persiste uma nova decisão pendente."""
-        decision = PendingDecision(
-            pending_id=str(uuid.uuid4()),
+        decision = new_decision(
             kind=kind,
             module_id=module_id,
             app_name=app_name,
             title=title,
             summary=summary,
             evidence=evidence,
-            created_at=now_iso(),
-            status="open",
             fan_q_overflow=fan_q_overflow,
             affected_paths=list(affected_paths or []),
             actions=list(actions or []),
@@ -145,22 +164,16 @@ class PendingStore:
                 return item
         return None
 
-    def update(self, updated: PendingDecision) -> None:
-        """Atualiza uma pendência existente preservando o restante."""
-        with self._exclusive() as items:
-            for idx, item in enumerate(items):
-                if item.pending_id == updated.pending_id:
-                    items[idx] = updated
-                    self._save_all(items)
-                    return
-            raise KeyError(f"Pendência não encontrada: {updated.pending_id}")
-
     def resolve(self, pending_id: str, resolution: str = "resolved") -> PendingDecision | None:
         """Marca uma pendência como resolvida ou dispensada."""
         def _close(item: PendingDecision) -> None:
             item.status = resolution
 
         return self._change(pending_id, _close)
+
+    def update(self, pending_id: str, change: Callable[[PendingDecision], None]) -> PendingDecision | None:
+        """Altera uma pendência aberta sem que outra thread ou processo a altere junto."""
+        return self._change(pending_id, change)
 
     def _change(self, pending_id: str, change: Callable[[PendingDecision], None]) -> PendingDecision | None:
         with self._exclusive() as items:

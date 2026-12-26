@@ -33,6 +33,7 @@ from mintsec.restic_repo import (
     BackupCancelled,
     BackupError,
     SpaceLimitReached,
+    SuspiciousChanges,
     WrongPassword,
     folder_size,
     public_name,
@@ -389,6 +390,106 @@ class CustomBackupTests(BackupCase):
                 )
         self.assertEqual(list((self.root / "v2").iterdir()), [], "sem nada recuperado, não sobra pasta vazia")
 
+    def _docs_with_two_copies(self) -> list[Path]:
+        files = [self.docs / f"r{n}.txt" for n in range(12)]
+        for path in files:
+            path.write_text("relatório com texto de verdade\n" * 300)
+        self.svc.configure(retention="minimal", limit_gb=1)
+        self.svc.init_repository(password=PASSWORD)
+        self.svc.backup_now(password=PASSWORD)
+        time.sleep(1.1)  # a hora da cópia é gravada em segundos
+        return files
+
+    def test_scrambled_documents_never_replace_the_good_copies(self) -> None:
+        for name in ("no lugar", "com outro nome"):
+            with self.subTest(name):
+                files = self._docs_with_two_copies()
+                before = self._ids()
+                for path in files:
+                    path.write_bytes(os.urandom(9000))
+                    if name != "no lugar":
+                        path.rename(path.with_name(f"{path.stem[::-1]}.zzq"))
+                for _attempt in range(2):
+                    with self.assertRaises(SuspiciousChanges) as raised:
+                        self.svc.backup_now(password=PASSWORD, initiated_by="schedule")
+                self.assertEqual(sorted(raised.exception.paths), sorted(map(str, files)))
+                self.assertEqual(self._ids(), before, "nada copiado nem apagado")
+                held = [p for p in self.svc.pending_store.list_open() if p.kind == "backup_held"]
+                self.assertEqual(len(held), 1, "um aviso só, mesmo tentando de novo")
+                with self.assertRaises(SuspiciousChanges, msg="mudaram mais documentos do que o usuário viu"):
+                    self.svc.backup_now(password=PASSWORD, accept_changes=len(files) - 1)
+                self.svc.backup_now(password=PASSWORD, accept_changes=len(files))
+                self.assertEqual([p for p in self.svc.pending_store.list_open() if p.kind == "backup_held"], [])
+                self.svc.backup_now(password=PASSWORD)  # mudanças aceitas não voltam a ser questionadas
+                for path in self.docs.iterdir():
+                    path.unlink()
+                shutil.rmtree(self.repo)
+                self.svc._update_state(changes_accepted_at=None, last_complete_id=None, last_backup_at=None)
+
+    def test_renaming_or_moving_does_not_get_around_the_protection(self) -> None:
+        def _part(path: Path) -> Path:
+            return path.with_name(path.name + ".part")
+
+        ways = {
+            "outra extensão de documento": lambda p: p.with_name(f"{p.stem[1:]}.docx"),
+            "extensão acrescentada": lambda p: p.with_name(p.name + ".zip"),
+            "outra pasta": lambda p: self.docs / "saida" / f"{p.stem[1:]}.bin",
+            "fora das regras da cópia": _part,
+        }
+        files = self._docs_with_two_copies()
+        self.svc.configure(exclude_patterns=["*.part"])
+        self.svc.backup_now(password=PASSWORD)
+        time.sleep(1.1)
+        before = self._ids()
+        good = files[0].read_bytes()
+        for name, target in ways.items():
+            with self.subTest(name):
+                made = []
+                for path in files:
+                    made.append(target(path))
+                    made[-1].parent.mkdir(exist_ok=True)
+                    made[-1].write_bytes(os.urandom(len(good) + 48))
+                    path.unlink()
+                with self.assertRaises(SuspiciousChanges) as raised:
+                    self.svc.backup_now(password=PASSWORD, initiated_by="schedule")
+                self.assertEqual(sorted(raised.exception.paths), sorted(map(str, files)))
+                self.assertEqual(self._ids(), before)
+                for path, new in zip(files, made, strict=True):
+                    new.unlink()
+                    path.write_bytes(good)
+
+    def test_a_clock_set_ahead_does_not_blind_the_protection(self) -> None:
+        files = self._docs_with_two_copies()
+        self.svc._update_state(changes_accepted_at="2099-01-01T00:00:00+00:00", last_backup_at="2099-01-01T00:00:00+00:00")
+        for path in files:
+            path.write_bytes(os.urandom(9000))
+        with self.assertRaises(SuspiciousChanges):
+            self.svc.backup_now(password=PASSWORD)
+
+    def test_recovered_documents_release_the_backup(self) -> None:
+        files = self._docs_with_two_copies()
+        good = files[0].read_bytes()
+        for path in files:
+            path.write_bytes(os.urandom(9000))
+        with self.assertRaises(SuspiciousChanges):
+            self.svc.backup_now(password=PASSWORD)
+        for path in files:
+            path.write_bytes(good)
+        self.svc.backup_now(password=PASSWORD)
+        self.assertEqual(self.svc.pending_store.list_open(), [])
+
+    def test_ordinary_changes_do_not_hold_the_backup(self) -> None:
+        files = self._docs_with_two_copies()
+        for path in files[:4]:
+            path.write_bytes(os.urandom(9000))  # poucos: pode ser coincidência
+        for path in files[4:]:
+            path.unlink()  # apagar não é embaralhar
+        folder = self.docs / "arquivo morto"
+        folder.mkdir()
+        for index in range(20):
+            (folder / f"velho{index}.pdf").write_bytes(os.urandom(9000))  # novos: não há versão boa a proteger
+        self.svc.backup_now(password=PASSWORD)
+
     def test_restore_says_what_did_not_come_back(self) -> None:
         odd = os.fsencode(self.docs) + b"/relat\xf3rio.txt"
         with open(odd, "wb") as handle:
@@ -417,6 +518,27 @@ class CustomBackupTests(BackupCase):
                 destination_dir=self.root / "volta2",
                 password=PASSWORD,
             )
+
+    def test_conflict_with_what_is_already_there_loses_nothing(self) -> None:
+        self._write("a.txt", text="a")
+        self._write("sub/b.txt", text="b")
+        self.svc.init_repository(password=PASSWORD)
+        self.svc.backup_now(password=PASSWORD)
+        for name, make in (("arquivo", lambda p: p.write_text("meu")), ("link", lambda p: p.symlink_to(self.disk))):
+            with self.subTest(name):
+                out = self.root / f"volta-{name}"
+                place = out / str(self.docs / "sub").lstrip("/")
+                place.parent.mkdir(parents=True)
+                make(place)
+                before = sorted(self.disk.iterdir())
+                with self.assertRaisesRegex(BackupError, "com-erros-"):
+                    self.svc.restore_files(
+                        snapshot_id=self._ids()[0], paths=[str(self.docs)], destination_dir=out, password=PASSWORD
+                    )
+                self.assertEqual([p.read_text() for p in out.rglob("b.txt")], ["b"])
+                self.assertEqual([p.read_text() for p in out.rglob("a.txt")], ["a"])
+                self.assertEqual(sorted(self.disk.iterdir()), before, "nada é gravado através de um link")
+                self.assertTrue(place.is_symlink() or place.read_text() == "meu")
 
     def test_long_choices_are_split_into_several_calls(self) -> None:
         paths = [f"/casa/{'x' * 80}/{index}.txt" for index in range(20_000)]

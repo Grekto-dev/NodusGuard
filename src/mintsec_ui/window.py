@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import ctypes
 import gc
 import os
 import time
@@ -15,15 +17,19 @@ gi.require_version("Gtk", "3.0")
 from gi.repository import Gdk, Gio, GLib, Gtk  # noqa: E402
 
 from mintsec import APP_NAME  # noqa: E402
+from mintsec.document_watch import DamageReport, DocumentWatcher  # noqa: E402
 from mintsec.formatting import build_error_report, display_path, format_error_message  # noqa: E402
-from mintsec.restic_repo import SpaceLimitReached  # noqa: E402
+from mintsec.restic_repo import SpaceLimitReached, SuspiciousChanges  # noqa: E402
 from mintsec.services.antimalware import ScanResult  # noqa: E402
 from mintsec.services.catalog import AUTO_DB_RETRY, SuiteController  # noqa: E402
+from mintsec.services.containment import ContainmentError  # noqa: E402
 from mintsec.update_check import RELEASES_PAGE  # noqa: E402
+from mintsec.user_dirs import user_dirs  # noqa: E402
 from mintsec_ui.a11y import set_accessible  # noqa: E402
 from mintsec_ui.actions import run_ui_task  # noqa: E402
 from mintsec_ui.desktop_notify import DesktopNotifier  # noqa: E402
 from mintsec_ui.dialogs.confirm import ask_action_confirmation  # noqa: E402
+from mintsec_ui.dialogs.damaged_documents import DamagedDocumentsDialog  # noqa: E402
 from mintsec_ui.dialogs.error_dialog import show_error_dialog  # noqa: E402
 from mintsec_ui.dialogs.first_run import FirstRunDialog  # noqa: E402
 from mintsec_ui.dialogs.pause_protection import PauseProtectionDialog  # noqa: E402
@@ -73,6 +79,8 @@ _MAX_DOWNLOAD_ATTEMPTS = 3
 _DOWNLOAD_RETRY_SECONDS = 300
 _FULL_BACKUP_RETRY_SECONDS = 24 * 3600.0
 _MAX_SEPARATE_ALERTS = 5
+_MAX_PATHS_SHOWN = 12
+_DAMAGE_KINDS = ("paused_app", "damaged_documents", "backup_held")
 
 
 class SuiteWindow(Gtk.ApplicationWindow):
@@ -108,6 +116,10 @@ class SuiteWindow(Gtk.ApplicationWindow):
         self.notifier = DesktopNotifier(controller.config_store)
         self.download_watcher = DownloadWatcher(self._on_downloads_ready)
         self.removable_watcher = RemovableMediaWatcher(self._on_removable_mounted)
+        self.document_watcher = DocumentWatcher(self._on_documents_damaged)
+        self._watched_folders: list[tuple[str, int, int]] = []
+        self._warned_partial_watch = False
+        self._warned_partial_downloads = False
         self._scanning_downloads = False
         self._download_attempts: dict[str, int] = {}
         self._use_system_titlebar: bool | None = None
@@ -358,6 +370,7 @@ class SuiteWindow(Gtk.ApplicationWindow):
                 self.controller.log_event("ERROR", "antimalware", str(exc), source="systemd")
             self.removable_watcher.start()
             self._sync_download_watcher()
+            self.sync_document_watcher()
             self._bg_timer_id = GLib.timeout_add_seconds(60, self._on_periodic_tick)
             self._refresh_bell()
             self.home_page.refresh(statuses=None)
@@ -370,9 +383,19 @@ class SuiteWindow(Gtk.ApplicationWindow):
         if getattr(self, "tray", None) is not None and self.tray.has_active_backend and not self._quitting:
             self.hide()
             self.home_page.set_animations_active(False)
-            trim_pixbuf_cache()
-            gc.collect()
+            self._release_memory()
             return True
+        return False
+
+    @staticmethod
+    def _release_memory() -> bool:
+        """Devolve ao sistema o que só a janela aberta usava."""
+        trim_pixbuf_cache()
+        gc.collect()
+        try:
+            ctypes.CDLL(None).malloc_trim(0)
+        except AttributeError:
+            pass  # só existe na glibc
         return False
 
     def _on_destroy(self, *_args: object) -> None:
@@ -384,6 +407,7 @@ class SuiteWindow(Gtk.ApplicationWindow):
             GLib.source_remove(self._activity_pulse_id)
             self._activity_pulse_id = None
         self.download_watcher.stop()
+        self.document_watcher.stop()
         self.removable_watcher.stop()
         self.notifier.close()
         self._active_tasks.clear()
@@ -1061,9 +1085,17 @@ class SuiteWindow(Gtk.ApplicationWindow):
         if self._destroyed:
             self._bg_timer_id = None
             return False
+        try:
+            self._run_periodic_tasks()
+        except Exception as exc:  # noqa: BLE001 - uma falha não pode desligar cópias e verificações automáticas
+            self.controller.log_event("ERROR", "refresh", format_error_message(exc), source="ui")
+        return True
+
+    def _run_periodic_tasks(self) -> None:
         if self.controller.check_pause_expiry():
             self.refresh_all(force=False)
         self._sync_download_watcher()
+        self.sync_document_watcher()
         self.notify_new_threats()
         now = time.monotonic()
         if (
@@ -1076,13 +1108,13 @@ class SuiteWindow(Gtk.ApplicationWindow):
         if (
             now >= self._auto_backup_not_before
             and not self.recovery_page.busy
-            and not any(w.get_modal() and w.get_visible() for w in Gtk.Window.list_toplevels())
+            and not self.has_open_dialog()
             and self.controller.is_auto_backup_due()
         ):
             self._auto_backup_not_before = now + _AUTO_BACKUP_RETRY_SECONDS
             self._start_auto_backup()
         if self._updating_db:
-            return True  # a verificação espera a base nova
+            return  # a verificação espera a base nova
         if (
             now >= self._auto_update_not_before
             and self._network_available()
@@ -1090,7 +1122,7 @@ class SuiteWindow(Gtk.ApplicationWindow):
         ):
             self._auto_update_not_before = now + AUTO_DB_RETRY.total_seconds()
             self._start_auto_db_update()
-            return True
+            return
         if (
             not self.scans_page._scanning
             and not self._auto_scanning
@@ -1098,7 +1130,6 @@ class SuiteWindow(Gtk.ApplicationWindow):
             and self.controller.is_auto_scan_due()
         ):
             self._start_auto_scan()
-        return True
 
     @staticmethod
     def _network_available() -> bool:
@@ -1143,7 +1174,7 @@ class SuiteWindow(Gtk.ApplicationWindow):
                 )
             else:
                 self._auto_scan_not_before = time.monotonic() + _AUTO_SCAN_RETRY_SECONDS
-            self.notify_new_threats()
+            self.notify_new_threats(getattr(outcome, "detections_omitted", 0))
             self.refresh_all(force=True)
 
         run_ui_task(
@@ -1157,8 +1188,8 @@ class SuiteWindow(Gtk.ApplicationWindow):
 
     # --- Avisos na tela, downloads, dispositivos externos e versão nova ---
 
-    def notify_new_threats(self) -> None:
-        """Avisa na tela sobre ameaças ainda não anunciadas, venham de qual verificação vierem."""
+    def notify_new_threats(self, omitted: int = 0) -> None:
+        """Avisa na tela sobre ameaças ainda não anunciadas; ``omitted`` são as que passaram do limite da lista."""
         store = self.controller.pending_store
         fresh = [
             p for p in store.list_open() if p.kind == "quarantine_detection" and not p.metadata.get("notified")
@@ -1186,8 +1217,9 @@ class SuiteWindow(Gtk.ApplicationWindow):
             sent = [
                 self.notifier.send(
                     subject="threats",
-                    title=tr("notify.threats_title", count=len(fresh)),
-                    body=tr("notify.threats_body", names=", ".join(p.app_name for p in fresh[:3])),
+                    title=tr("notify.threats_title", count=len(fresh) + omitted),
+                    body=tr("notify.threats_body", names=", ".join(p.app_name for p in fresh[:3]))
+                    + (f" {tr('notify.scan_again')}" if omitted else ""),
                     actions=review,
                     critical=True,
                 )
@@ -1210,8 +1242,124 @@ class SuiteWindow(Gtk.ApplicationWindow):
         )
         if wanted:
             self.download_watcher.start()
+            if not self.download_watcher.is_complete and not self._warned_partial_downloads:
+                self._warned_partial_downloads = self.notifier.send(
+                    subject="downloads-partial",
+                    title=tr("notify.downloads_partial_title"),
+                    body=tr("notify.downloads_partial_body"),
+                )
         else:
             self.download_watcher.stop()
+
+    def sync_document_watcher(self) -> None:
+        """Mantém a vigia de documentos conforme as opções e as pastas atuais."""
+        if self.controller.containment.settle_closed():
+            self.refresh_all(force=False)
+        self._announce_damage()
+        cfg = self.controller.config_store.load()
+        paths: list[str] = []
+        if cfg.pause_policy != "off" and not cfg.is_protection_paused_now():
+            paths = [str(p) for p in user_dirs("DOCUMENTS", "DESKTOP", "PICTURES", "VIDEOS", "MUSIC", "DOWNLOAD")]
+            paths += [p for p in self.controller.recovery.source_paths() if p not in paths and os.path.isdir(p)]
+        # Uma pasta trocada por outra de mesmo nome precisa ser vigiada de novo
+        folders = []
+        for path in paths:
+            with contextlib.suppress(OSError):
+                info = os.stat(path)
+                folders.append((path, info.st_dev, info.st_ino))
+        if folders != self._watched_folders or (folders and not self.document_watcher.active):
+            self.document_watcher.stop()
+            self._watched_folders = folders
+            if folders:
+                self.document_watcher.start(paths)
+        elif not self.document_watcher.is_complete and not self._warned_partial_watch:
+            self._warned_partial_watch = self.notifier.send(
+                subject="documents-partial",
+                title=tr("notify.watch_partial_title"),
+                body=tr("notify.watch_partial_body"),
+            )
+
+    def document_watch_status(self) -> str:
+        """Situação da vigia de documentos, como chave de tradução."""
+        if not self._watched_folders:
+            return "settings.watch_off"
+        if not self.document_watcher.active:
+            return "settings.watch_failed"
+        return "settings.watch_on" if self.document_watcher.is_complete else "settings.watch_partial"
+
+    def has_open_dialog(self) -> bool:
+        return any(w.get_modal() and w.get_visible() for w in Gtk.Window.list_toplevels())
+
+    def _on_documents_damaged(self, report: DamageReport) -> None:
+        """Roda na linha de execução da vigia: a pausa não pode esperar pela interface."""
+        try:
+            if self.controller.containment.handle_damage(report) is not None:
+                GLib.idle_add(self._show_damage)
+        except Exception as exc:  # noqa: BLE001 - sem espaço para guardar o aviso, por exemplo
+            GLib.idle_add(self._show_unsaved_damage, report, format_error_message(exc))
+
+    def _show_unsaved_damage(self, report: DamageReport, problem: str) -> bool:
+        self.controller.log_event("ERROR", "recovery", problem, source="document_watch")
+        self.notifier.send(
+            subject="damage",
+            title=localize_text("Seus documentos estão sendo embaralhados"),
+            body="\n".join(display_path(path) for path in report.paths[:3]),
+            critical=True,
+            urgent=True,
+        )
+        return False
+
+    def _show_damage(self) -> bool:
+        if not self._destroyed:
+            self._announce_damage()
+            self.refresh_all(force=False)
+        return False
+
+    def _announce_damage(self) -> None:
+        store = self.controller.pending_store
+        for item in store.list_open():
+            if item.kind not in _DAMAGE_KINDS or item.metadata.get("notified"):
+                continue
+            review = (tr("notify.review"), lambda pending_id=item.pending_id: self._review_from_notification(pending_id))
+            sent = self.notifier.send(
+                subject=f"damage:{item.pending_id}",
+                title=localize_text(item.title),
+                body=f"{localize_text(item.app_name)}: {localize_text(item.evidence)}".removeprefix(": "),
+                actions={"default": review, "review": review},
+                critical=True,
+                urgent=True,
+            )
+            if sent:
+                store.mark_notified(item.pending_id, item.affected_paths)
+
+    def _review_from_notification(self, pending_id: str) -> None:
+        self.present_from_tray()
+        if self.has_open_dialog():
+            return  # o usuário já está decidindo algo; a pendência continua no sino
+        self.open_pending_review(pending_id)
+
+    def _review_damage(self, decision: Any) -> None:
+        containment = self.controller.containment
+        dialog = DamagedDocumentsDialog(self, decision, can_pause=containment.can_pause(decision))
+        dialog.run()
+        choice = dialog.choice
+        dialog.destroy()
+        if choice == "pause":
+            try:
+                self.open_pending_review(containment.pause(decision).pending_id)
+            except ContainmentError as exc:
+                self.show_error(exc, operation=tr("damage.pause"))
+        elif choice == "recover":
+            self._on_open_incident_recovery(decision, False)
+        elif choice == "mine":
+            if decision.kind == "backup_held":
+                self.navigate_to("recovery", tab="files")
+                self.recovery_page.start_backup(accept_changes=int(decision.metadata.get("total") or 0))
+            else:
+                containment.allow(decision)
+                self.controller.pending_store.resolve(decision.pending_id, resolution="reviewed")
+        elif choice == "solved":
+            self.controller.pending_store.resolve(decision.pending_id, resolution="reviewed")
 
     def _on_downloads_ready(self, paths: list[str]) -> bool:
         if self._scanning_downloads or self._updating_db or self.controller.config_store.load().game_mode:
@@ -1236,9 +1384,9 @@ class SuiteWindow(Gtk.ApplicationWindow):
                 source="clamscan",
             )
             if outcome.detections:
-                self.notify_new_threats()
+                self.notify_new_threats(outcome.detections_omitted)
                 self.refresh_all(force=False)
-            elif outcome.unverified_items:
+            if outcome.unverified_items:
                 self._warn_unverified_downloads(names)
 
         run_ui_task(
@@ -1302,8 +1450,11 @@ class SuiteWindow(Gtk.ApplicationWindow):
                 return
             message = format_error_message(error)
             self.controller.log_event("ERROR", "recovery", message, source="restic")
-            if isinstance(error, SpaceLimitReached):
+            if isinstance(error, (SpaceLimitReached, SuspiciousChanges)):
                 self._auto_backup_not_before = time.monotonic() + _FULL_BACKUP_RETRY_SECONDS
+            if isinstance(error, SuspiciousChanges):
+                self._announce_damage()
+                return
             self.notifier.send(
                 subject="backup-failed",
                 title=tr("notify.backup_failed"),
@@ -1388,7 +1539,7 @@ class SuiteWindow(Gtk.ApplicationWindow):
 
     def open_pending_review(self, pending_id: str) -> None:
         decision = self.controller.pending_store.get(pending_id)
-        if decision is None:
+        if decision is None or decision.status != "open":
             self.refresh_all(force=False)
             return
         if decision.kind == "paused_app":
@@ -1401,6 +1552,11 @@ class SuiteWindow(Gtk.ApplicationWindow):
             )
             dlg.run()
             dlg.destroy()
+            self.refresh_all(force=False)
+            return
+
+        if decision.kind in _DAMAGE_KINDS:
+            self._review_damage(decision)
             self.refresh_all(force=False)
             return
 
@@ -1438,7 +1594,9 @@ class SuiteWindow(Gtk.ApplicationWindow):
         if not paths:
             return False
         detection = str(decision.metadata.get("detection_name") or decision.evidence)
-        shown = "\n".join(display_path(p) for p in paths)
+        shown = "\n".join(display_path(p) for p in paths[:_MAX_PATHS_SHOWN])
+        if len(paths) > _MAX_PATHS_SHOWN:
+            shown += "\n" + tr("bk.and_more", count=len(paths) - _MAX_PATHS_SHOWN)
         if not confirm_quarantine(self, file_path=shown, detection_name=detection):
             return False
         errors: list[Exception] = []

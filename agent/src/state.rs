@@ -6,10 +6,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::Local;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 use uuid::Uuid;
+
+const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024; // o mesmo de contracts.py
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -63,8 +65,65 @@ pub struct PendingFile {
     pub version: u32,
     #[serde(default)]
     pub updated_at: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "readable_items")]
     pub items: Vec<PendingDecision>,
+}
+
+/// Um item estragado não pode esconder os demais.
+fn readable_items<'de, D: Deserializer<'de>>(source: D) -> Result<Vec<PendingDecision>, D::Error> {
+    let items = Vec::<Value>::deserialize(source)?;
+    Ok(items
+        .into_iter()
+        .filter_map(|item| serde_json::from_value(item).ok())
+        .collect())
+}
+
+/// O Python escreve cada byte fora de UTF-8 de um nome de arquivo como `\udcXX`, que uma `String`
+/// não aceita. Enquanto está na memória, o byte fica nesta faixa de uso privado do Unicode.
+const RAW_BYTE_BASE: u32 = 0x10_FC00;
+
+fn escape_at(json: &str, at: usize) -> Option<u32> {
+    let digits = json.get(at..)?.strip_prefix("\\u")?.get(..4)?;
+    u32::from_str_radix(digits, 16).ok()
+}
+
+fn hide_raw_bytes(json: &str) -> String {
+    let mut out = String::with_capacity(json.len());
+    let mut at = 0;
+    while let Some(found) = json[at..].find('\\') {
+        out.push_str(&json[at..at + found]);
+        at += found;
+        let length = match escape_at(json, at) {
+            Some(0xD800..=0xDBFF) if matches!(escape_at(json, at + 6), Some(0xDC00..=0xDFFF)) => 12,
+            Some(code @ 0xDC80..=0xDCFF) => {
+                out.extend(char::from_u32(RAW_BYTE_BASE + (code & 0xFF)));
+                at += 6;
+                continue;
+            }
+            Some(0xD800..=0xDFFF) => {
+                out.push(char::REPLACEMENT_CHARACTER);
+                at += 6;
+                continue;
+            }
+            Some(_) => 6,
+            None => 1 + json[at + 1..].chars().next().map_or(0, char::len_utf8),
+        };
+        out.push_str(&json[at..at + length]);
+        at += length;
+    }
+    out.push_str(&json[at..]);
+    out
+}
+
+fn restore_raw_bytes(json: &str) -> String {
+    let mut out = String::with_capacity(json.len());
+    for c in json.chars() {
+        match (c as u32).checked_sub(RAW_BYTE_BASE) {
+            Some(byte @ 0x80..=0xFF) => out.push_str(&format!("\\udc{byte:02x}")),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 fn default_version() -> u32 {
@@ -136,10 +195,10 @@ impl StateStore {
             )
             .into());
         }
-        if meta.len() > 4 * 1024 * 1024 {
+        if meta.len() > MAX_FILE_BYTES {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                "Arquivo de pendências excede o limite de 4 MiB",
+                "Arquivo de pendências excede o limite de 16 MiB",
             )
             .into());
         }
@@ -147,7 +206,7 @@ impl StateStore {
         if raw.trim().is_empty() {
             return Ok(PendingFile::default());
         }
-        Ok(serde_json::from_str(&raw)?)
+        Ok(serde_json::from_str(&hide_raw_bytes(&raw))?)
     }
 
     pub fn save(&self, file: &PendingFile) -> Result<(), StateError> {
@@ -181,7 +240,7 @@ impl StateStore {
             .unwrap_or_else(|| Path::new("."))
             .join(tmp_name);
 
-        let payload = serde_json::to_string_pretty(file)?;
+        let payload = restore_raw_bytes(&serde_json::to_string_pretty(file)?);
         let write_res: std::io::Result<()> = (|| {
             let mut f = OpenOptions::new()
                 .write(true)
@@ -332,6 +391,31 @@ mod tests {
 
         assert!(store.resolve(&d1.pending_id, "terminated").unwrap());
         assert_eq!(store.open_count().unwrap(), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn names_outside_utf8_survive_and_a_bad_item_hides_nothing() {
+        let dir = std::env::temp_dir().join(format!("mintsec-agent-bytes-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("pending.json");
+        let name = r"/x/a\udcff\ud83d\ude00\\udc80\u00e7";
+        let item = |id: &str| {
+            format!(
+                r#"{{"pending_id":"{id}","kind":"k","module_id":"m","title":"t","summary":"s",
+                "created_at":"c","affected_paths":["{name}"],"metadata":{{"i":{{"{name}":[1]}}}}}}"#
+            )
+        };
+        fs::write(&p, format!(r#"{{"items":[7,{{"kind":1}},{},{}]}}"#, item("a"), item("b"))).unwrap();
+        let store = StateStore::new(p.clone());
+        assert_eq!(store.open_count().unwrap(), 2);
+        assert!(store.resolve("a", "ignored").unwrap());
+        let saved = fs::read_to_string(&p).unwrap();
+        assert_eq!(saved.matches(r"/x/a\udcff😀\\udc80ç").count(), 4);
+        assert_eq!(store.open_count().unwrap(), 1);
+        for broken in [r"\", r"\u", r"\ud83d", r"\ud83d\u0041", "\\é", r"\udcf"] {
+            hide_raw_bytes(broken); // JSON inválido não pode derrubar o agente
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

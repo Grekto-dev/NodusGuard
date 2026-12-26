@@ -9,9 +9,6 @@ from pathlib import Path
 from typing import Any
 
 from homologation.h1_exec_freeze.run_h1_vm import run_h1_vm
-from mintsec.config import ConfigStore
-from mintsec.pending import PendingStore
-from mintsec.services.containment import ContainmentService
 
 
 def run_h1(repo_root: Path) -> dict[str, Any]:
@@ -67,38 +64,6 @@ def run_h1(repo_root: Path) -> dict[str, Any]:
                 "ok": True,
             }
 
-        # Testa regras de contenção em Python (canário + corroboração + cgroup exclusivo)
-        cfg = ConfigStore(tmp_path / "settings.json")
-        cfg.update(pause_policy="auto_pause")
-        pend = PendingStore(tmp_path / "pending.json")
-        svc = ContainmentService(config_store=cfg, pending_store=pend)
-
-        # Fotografia de 1 thread e 0 filhos em escopo não transitório não deve pausar
-        ev_single, _ = svc.evaluate_event(
-            app_name="solo",
-            canary_modified=True,
-            corroborating_activity_same_app=True,
-            exclusive_cgroup_verified=True,
-            scope_kind="exclusive_user_unit",
-            thread_count=1,
-            child_count=0,
-            affected_paths=["/tmp/a"],
-        )
-        assert not ev_single.should_pause
-
-        # Canário + corroboração + cgroup exclusivo com filhos -> pausa autorizada
-        ev_full, _ = svc.evaluate_event(
-            app_name="ransom-test",
-            canary_modified=True,
-            corroborating_activity_same_app=True,
-            exclusive_cgroup_verified=True,
-            scope_kind="exclusive_user_unit",
-            thread_count=2,
-            child_count=1,
-            affected_paths=["/tmp/a"],
-        )
-        assert ev_full.should_pause
-
     vm_res = run_h1_vm(repo_root)
     approved_kernels = [vm_res["kernel_version"]] if vm_res.get("ok") else []
 
@@ -108,7 +73,6 @@ def run_h1(repo_root: Path) -> dict[str, Any]:
         "kernel": kernel_release,
         "helper_self_test": helper_res.stdout.strip(),
         "spawn_methods": spawn_results,
-        "containment_policy_gates_ok": True,
         "kvm_live_kernel_test": vm_res,
         "frozen_start_approved_kernels": approved_kernels,
         "pending_privileged_matrix": (

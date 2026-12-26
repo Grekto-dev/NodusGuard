@@ -14,7 +14,7 @@ from mintsec.contracts import atomic_write_json, read_json_safe, xdg_dir
 VALID_THEME_MODES = {"follow_system", "light", "dark"}
 VALID_THEME_PRESETS = {"lavender", "neutral_light", "system_dark", "graphite_dark"}
 VALID_DENSITIES = {"essential", "detailed"}
-VALID_PAUSE_POLICIES = {"unset", "alert_only", "auto_pause"}
+VALID_PAUSE_POLICIES = {"unset", "off", "alert_only", "auto_pause"}
 VALID_FIREWALL_OUTBOUND = {"monitor_only", "block_per_app"}
 VALID_LANGUAGES = {"en", "pt_BR"}
 VALID_PAUSE_MODES = {"none", "timed", "until_restart", "indefinite"}

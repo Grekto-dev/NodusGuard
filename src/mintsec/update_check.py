@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import re
-import urllib.request
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable
@@ -26,6 +25,8 @@ def _parse_version(text: Any) -> tuple[int, int, int] | None:
 
 
 def _fetch_latest() -> dict[str, Any]:
+    import urllib.request  # só quando há rede a usar: carrega vários MB
+
     request = urllib.request.Request(
         _LATEST_API, headers={"Accept": "application/vnd.github+json", "User-Agent": "NodusGuard"}
     )

@@ -146,7 +146,7 @@ class IncidentManager:
             raise FileNotFoundError(f"Versão a restaurar não encontrada: {restored_src}")
         if target.is_symlink():
             raise PermissionError(f"Arquivo alvo de sobrescrita não pode ser symlink: {target}")
-        if not target.exists():
+        if not target.is_file():
             raise FileNotFoundError(f"Arquivo original esperado não encontrado: {target}")
 
         inc_dir = self.incident_dir(incident_id)
@@ -235,7 +235,12 @@ class IncidentManager:
                     total += fpath.stat().st_size
                 except OSError:
                     pass
-        items = [PreservedItem(**entry) for entry in manifest.get("items", [])]
+        items = []
+        for entry in manifest.get("items") or []:
+            try:
+                items.append(PreservedItem(**entry))
+            except TypeError:
+                continue  # um registro estragado não pode esconder os demais
         return IncidentReport(
             incident_id=incident_id,
             incident_dir=str(inc_dir),

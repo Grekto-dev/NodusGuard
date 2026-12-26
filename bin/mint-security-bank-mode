@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/python3 -I
 """Lançador do Modo Banco com conta/servidor gráfico separados, áudio isolado e retorno ao VT."""
 
 from __future__ import annotations

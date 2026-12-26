@@ -143,12 +143,11 @@ class SubprocessRunner:
                 timed_out=False,
             )
 
-        if background:
-            # Tarefa automática: cede CPU a tudo que o usuário estiver fazendo
-            try:
-                os.setpriority(os.PRIO_PROCESS, proc_cm.pid, 15)
-            except OSError:
-                pass
+        # Tarefas longas cedem CPU e disco ao que o usuário estiver fazendo; as automáticas, ainda mais
+        try:
+            os.setpriority(os.PRIO_PROCESS, proc_cm.pid, 15 if background else 5)
+        except OSError:
+            pass
 
         def _signal_pg(p: subprocess.Popen[str], sig: int) -> None:
             try:

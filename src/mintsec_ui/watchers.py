@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import stat
 import time
@@ -24,7 +25,8 @@ _SETTLE_SECONDS = 3.0
 _PARTIAL_SETTLE_SECONDS = 60.0
 _POLL_SECONDS = 1
 _MAX_WATCHED_TREE = 5000
-_MAX_WATCHED_FOLDERS = 500
+_MAX_WATCHED_FOLDERS = 5000
+_MAX_POLL_SHARE = 0.1  # parte do tempo que conferir a fila pode ocupar a interface
 
 _ARRIVAL_EVENTS = {
     Gio.FileMonitorEvent.CREATED,
@@ -74,6 +76,7 @@ class DownloadWatcher:
         self._monitors: dict[str, Any] = {}
         self._pending: dict[str, tuple[float, tuple[int, int] | None]] = {}
         self._poll_id = 0
+        self.is_complete = True  # falso se houver mais pastas do que é possível acompanhar
 
     @property
     def active(self) -> bool:
@@ -98,12 +101,15 @@ class DownloadWatcher:
                 continue
             monitor.connect("changed", self._on_changed)
             self._monitors[folder] = monitor
+        if queue:
+            self.is_complete = False
 
     def stop(self) -> None:
         for monitor in self._monitors.values():
             monitor.cancel()
         self._monitors.clear()
         self._pending.clear()
+        self.is_complete = True
         if self._poll_id:
             GLib.source_remove(self._poll_id)
             self._poll_id = 0
@@ -153,9 +159,9 @@ class DownloadWatcher:
         if ready and self._on_ready(ready):
             for path in ready:
                 self._pending.pop(path, None)
-        if self._pending:
-            return True
-        self._poll_id = 0
+        # Uma árvore enorme na fila demora a conferir: espaça as próximas para não prender a interface
+        pause = max(_POLL_SECONDS, math.ceil((time.monotonic() - now) / _MAX_POLL_SHARE))
+        self._poll_id = GLib.timeout_add_seconds(pause, self._on_poll) if self._pending else 0
         return False
 
 

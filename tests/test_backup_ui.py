@@ -327,6 +327,62 @@ if shot:
         if adjustment is not None:
             adjustment.get_vadjustment().set_value(330)
         snap(name, win)
+# 10. Documentos embaralhados: a copia para, o aviso aparece e a decisao e do usuario
+from mintsec_ui import window as window_module
+from mintsec_ui.dialogs.damaged_documents import DamagedDocumentsDialog
+assert win.document_watcher.active, "a vigia comeca com o aplicativo"
+ctrl.config_store.update(pause_policy="off"); win.sync_document_watcher()
+assert not win.document_watcher.active
+sent = []
+win.notifier.send = lambda **k: sent.append(k) or True
+papers = [docs / f"nota{n}.txt" for n in range(8)]
+for paper in papers: paper.write_text("texto comum\n" * 400)
+page.on_option_changed(include_paths=[str(docs)])
+page.run_backup(PASSWORD); assert pump(idle), feedback()
+pump(seconds=1.2)
+for paper in papers: paper.write_bytes(os.urandom(9000))
+choices = iter(["later", "mine"])
+seen = []
+class Choosing(DamagedDocumentsDialog):
+    def run(self):
+        pump(seconds=0.3)
+        assert self.get_focus() is next(iter(self.buttons.values()))
+        if shot: snap("dano", self)
+        seen.append(list(self.buttons))
+        self.buttons[next(choices)].clicked()
+window_module.DamagedDocumentsDialog = Choosing
+page._password_for = lambda *a, **k: PASSWORD
+page.btn_backup_now.clicked(); assert pump(idle)
+assert seen == [["recover", "mine", "later"]], seen
+held = [p for p in ctrl.pending_store.list_open() if p.kind == "backup_held"]
+assert len(held) == 1 and "8" in feedback(), feedback()
+win.sync_document_watcher()
+assert len(sent) == 1 and sent[0]["urgent"], sent
+win.sync_document_watcher(); assert len(sent) == 1, "um aviso so"
+win.open_pending_review(held[0].pending_id); assert page.busy and pump(idle), feedback()
+assert not ctrl.pending_store.list_open(), feedback()
+
+# 11. Vigia ligada: o programa e pausado, o aviso chega e as decisoes agem no processo de verdade
+import subprocess, sys
+from mintsec.document_watch import process_state
+from mintsec_ui.dialogs.paused_app import PausedAppDialog
+for paper in papers: paper.write_text("texto comum\n" * 400)
+ctrl.config_store.update(pause_policy="auto_pause", do_not_disturb=True); win.sync_document_watcher()
+assert win.document_watcher.active and win.document_watcher.ready.wait(10)
+code = "import os,sys,time\nfor p in sys.argv[1:]:\n f=open(p,'r+b',buffering=0); f.write(os.urandom(2400)); time.sleep(.04); f.write(os.urandom(2400)); f.close()\ntime.sleep(60)"
+program = subprocess.Popen([sys.executable, "-c", code, *map(str, papers)])
+assert pump(lambda: any(p.kind == "paused_app" for p in ctrl.pending_store.list_open()), 15)
+assert process_state(program.pid) == "T"
+assert pump(lambda: len(sent) == 2, 5), sent
+paused = ctrl.pending_store.list_open()[0]
+assert ctrl.get_home_verdict().severity == "critical"
+dialog = PausedAppDialog(win, controller=ctrl, decision=paused); pump(seconds=0.4)
+if shot: snap("pausado", dialog)
+with mock.patch("mintsec_ui.dialogs.paused_app.ask_action_confirmation", return_value=True):
+    dialog.resume_btn.clicked(); assert process_state(program.pid) != "T"
+    dialog.destroy()
+    assert not ctrl.pending_store.list_open()
+program.kill(); program.wait()
 win.destroy()
 pump(seconds=0.2)
 print("BACKUP_UI_OK")

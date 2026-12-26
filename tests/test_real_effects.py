@@ -538,8 +538,7 @@ class PendingNotificationTests(_TempDirTest):
             )
 
         first = _add("/a")
-        first.metadata["notified"] = True
-        store.update(first)
+        store.mark_notified(first.pending_id, ["/a"])
         _add("/a")
         self.assertTrue(store.list_open()[0].metadata.get("notified"))
         _add("/b")

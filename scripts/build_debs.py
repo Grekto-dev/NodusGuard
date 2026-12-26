@@ -176,14 +176,14 @@ def build_all() -> list[Path]:
 
         daemon_shim = usr_bin / "mint-security-daemon"
         daemon_shim.write_text(
-            "#!/usr/bin/env python3\nimport sys\nfrom mintsec.services.daemon import main\nsys.exit(main())\n",
+            "#!/usr/bin/python3 -I\nimport sys\nfrom mintsec.services.daemon import main\nsys.exit(main())\n",
             encoding="utf-8",
         )
         daemon_shim.chmod(0o755)
 
         dns_shim = usr_bin / "mint-security-dns"
         dns_shim.write_text(
-            "#!/usr/bin/python3\nimport sys\nfrom mintsec.dns_filter import main\nsys.exit(main())\n",
+            "#!/usr/bin/python3 -I\nimport sys\nfrom mintsec.dns_filter import main\nsys.exit(main())\n",
             encoding="utf-8",
         )
         dns_shim.chmod(0o755)

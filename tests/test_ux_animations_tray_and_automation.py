@@ -268,8 +268,8 @@ class UxAutomationBackendTests(unittest.TestCase):
             huge = base / "huge.json"
             with huge.open("wb") as handle:
                 handle.truncate(17 * 1024 * 1024)
-            with self.assertRaises(ValueError):
-                read_json_safe(huge, default={})
+            self.assertEqual(read_json_safe(huge, default={}), {}, "guardado à parte, sem travar o aplicativo")
+            self.assertFalse(huge.exists())
 
             # ConfigStore sanitiza recomendações malformadas e datas inválidas
             cfg_file = base / "settings.json"
@@ -536,6 +536,20 @@ try:
         gtk_settings.set_property("gtk-enable-animations", False)
         flush(240)
         assert win.home_page.status_canvas._timer_id is None
+
+        # Parada na tela inicial, a animação descansa; uma mudança de estado a acorda
+        from mintsec_ui import animations
+        canvas = animations.ProtectionStatusCanvas()
+        canvas._should_animate = lambda: not canvas._resting
+        canvas._awake_since -= animations._MOTION_SECONDS + 1
+        for _step in range(60):
+            canvas._last_tick -= 0.1
+            if not canvas._on_tick():
+                break
+        assert canvas._resting and canvas._phase == animations._REST_PHASE
+        canvas.set_status("alert")
+        assert not canvas._resting and canvas._timer_id is not None
+        canvas._stop_timer()
         canvas_draws[0] = 0
         flush(250)
         assert canvas_draws[0] == 0, f"Expected 0 draws when animations disabled, got {canvas_draws[0]}"

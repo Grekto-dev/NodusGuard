@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib.machinery
 import importlib.util
 import json
@@ -196,7 +197,9 @@ class SecurityAuditTests(unittest.TestCase):
         listed: list[str] = []
         original = am._run_file_list
         am._run_file_list = lambda argv, paths, kw: listed.extend(paths) or original(argv, paths, kw)
-        am.run_scan(scope="custom", paths=["--infected", str(sample)])
+        (self.root / "--infected").write_bytes(b"limpo")
+        with contextlib.chdir(self.root):
+            am.run_scan(scope="custom", paths=["--infected", str(sample)])
         clam_calls = [c for c in self.runner.calls if c and c[0].endswith("clamscan")]
         self.assertTrue(clam_calls)
         self.assertNotIn("--infected", clam_calls[-1], "nome de arquivo nunca vira opção")
