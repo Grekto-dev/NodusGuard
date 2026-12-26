@@ -26,7 +26,8 @@ from mintsec.runner import SubprocessRunner
 from mintsec.services.base import ModuleService
 
 _FW_TARGET_RE = re.compile(
-    r"^(\d{1,5}(?::\d{1,5})?(?:/(?:tcp|udp))?|[a-zA-Z][a-zA-Z0-9._-]{0,31})$"
+    r"^(\d{1,5}(?::\d{1,5})?(?:/(?:tcp|udp))?|[a-zA-Z][a-zA-Z0-9._-]{0,31})$",
+    re.ASCII,
 )
 _UFW_PROFILE_RE = re.compile(r"^[A-Za-z0-9 ._+-]{1,48}$")
 
@@ -66,6 +67,16 @@ def _validate_source_cidr(source_cidr: str | None) -> str:
     if raw.startswith("-") or "\r" in raw or "\n" in raw or "\0" in raw or any(ch.isspace() for ch in raw):
         raise ValueError(f"Faixa de rede inválida: {source_cidr}")
     return str(ipaddress.ip_network(raw, strict=False))
+
+
+def _validate_new_source(source_cidr: str | None) -> str:
+    """Origem de uma regra nova: uma rede, e não boa parte da internet. As já gravadas podem ser removidas."""
+    clean = _validate_source_cidr(source_cidr)
+    if clean:
+        network = ipaddress.ip_network(clean)
+        if network.prefixlen < (8 if network.version == 4 else 7):  # 10.0.0.0/8 e fc00::/7
+            raise ValueError(f"Faixa ampla demais para uma rede local: {source_cidr}")
+    return clean
 
 
 def _validate_app_label(name: str) -> str:
@@ -489,7 +500,7 @@ class FirewallService(ModuleService):
         preset_id: str = "",
     ) -> FirewallRule:
         clean_dir, clean_target, clean_action = _validate_rule_inputs(direction, target, action)
-        clean_cidr = _validate_source_cidr(source_cidr)
+        clean_cidr = _validate_new_source(source_cidr)
         clean_app = _validate_app_label(app_name) if app_name else ""
 
         managed: list[dict[str, Any]] = []
@@ -604,7 +615,7 @@ class FirewallService(ModuleService):
 
         use_lan = preset.default_lan_only if lan_only is None else bool(lan_only)
         cidr = (
-            _validate_source_cidr(source_cidr)
+            _validate_new_source(source_cidr)
             if (use_lan and source_cidr)
             else (detect_local_lan_cidr(self.runner) if use_lan else "")
         )
@@ -747,7 +758,7 @@ class FirewallService(ModuleService):
             raise FileNotFoundError("Binário ufw não encontrado.")
 
         cidr = (
-            _validate_source_cidr(source_cidr)
+            _validate_new_source(source_cidr)
             if (lan_only and source_cidr)
             else (detect_local_lan_cidr(self.runner) if lan_only else "")
         )

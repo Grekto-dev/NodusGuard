@@ -19,7 +19,7 @@ from gi.repository import Gdk, Gio, GLib, Gtk  # noqa: E402
 from mintsec import APP_NAME  # noqa: E402
 from mintsec.document_watch import DamageReport, DocumentWatcher  # noqa: E402
 from mintsec.formatting import build_error_report, display_path, format_error_message  # noqa: E402
-from mintsec.restic_repo import SpaceLimitReached, SuspiciousChanges  # noqa: E402
+from mintsec.restic_repo import DestinationDamaged, SpaceLimitReached, SuspiciousChanges, is_remote  # noqa: E402
 from mintsec.services.antimalware import ScanResult  # noqa: E402
 from mintsec.services.catalog import AUTO_DB_RETRY, SuiteController  # noqa: E402
 from mintsec.services.containment import ContainmentError  # noqa: E402
@@ -1262,16 +1262,20 @@ class SuiteWindow(Gtk.ApplicationWindow):
             paths = [str(p) for p in user_dirs("DOCUMENTS", "DESKTOP", "PICTURES", "VIDEOS", "MUSIC", "DOWNLOAD")]
             paths += [p for p in self.controller.recovery.source_paths() if p not in paths and os.path.isdir(p)]
         # Uma pasta trocada por outra de mesmo nome precisa ser vigiada de novo
+        repo = str(self.controller.recovery.current_config().get("repo_path") or "")
+        ignored = "" if is_remote(repo) else repo
         folders = []
         for path in paths:
             with contextlib.suppress(OSError):
                 info = os.stat(path)
                 folders.append((path, info.st_dev, info.st_ino))
+        if folders:
+            folders.append((ignored, 0, 0))
         if folders != self._watched_folders or (folders and not self.document_watcher.active):
             self.document_watcher.stop()
             self._watched_folders = folders
             if folders:
-                self.document_watcher.start(paths)
+                self.document_watcher.start(paths, ignored=ignored)
         elif not self.document_watcher.is_complete and not self._warned_partial_watch:
             self._warned_partial_watch = self.notifier.send(
                 subject="documents-partial",
@@ -1450,7 +1454,7 @@ class SuiteWindow(Gtk.ApplicationWindow):
                 return
             message = format_error_message(error)
             self.controller.log_event("ERROR", "recovery", message, source="restic")
-            if isinstance(error, (SpaceLimitReached, SuspiciousChanges)):
+            if isinstance(error, (DestinationDamaged, SpaceLimitReached, SuspiciousChanges)):
                 self._auto_backup_not_before = time.monotonic() + _FULL_BACKUP_RETRY_SECONDS
             if isinstance(error, SuspiciousChanges):
                 self._announce_damage()
@@ -1597,7 +1601,8 @@ class SuiteWindow(Gtk.ApplicationWindow):
         shown = "\n".join(display_path(p) for p in paths[:_MAX_PATHS_SHOWN])
         if len(paths) > _MAX_PATHS_SHOWN:
             shown += "\n" + tr("bk.and_more", count=len(paths) - _MAX_PATHS_SHOWN)
-        if not confirm_quarantine(self, file_path=shown, detection_name=detection):
+        others = self.controller.antimalware.count_other_names(paths)
+        if not confirm_quarantine(self, file_path=shown, detection_name=detection, other_names=others):
             return False
         errors: list[Exception] = []
         for path in paths:

@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import ast
 import dataclasses
+import http.server
 import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from datetime import datetime, timedelta
@@ -138,6 +140,53 @@ class DnsFilterTests(_TempDirTest):
         self.files.update(self._fetch)
         self.assertIsNone(self.files.find_block("archive.ubuntu.com"))
         self.assertIsNone(self.files.find_block("raw.githubusercontent.com"))
+
+    def test_a_whole_country_or_the_filter_itself_is_never_blocked(self) -> None:
+        self.lists["golpe"] |= {"com.br", "gov.br", "co.uk", "com.vn", "nodusguard.internal", dns_filter.CANARY_DOMAIN, "co.cc"}
+        self.files.update(self._fetch)
+        for domain in ("banco.com.br", "receita.gov.br", "loja.co.uk", "loja.com.vn", dns_filter.CANARY_DOMAIN):
+            self.assertIsNone(self.files.find_block(domain), domain)
+        self.assertIsNotNone(self.files.find_block("golpe.co.cc"), "domínio gratuito, bloqueado de propósito")
+        self.assertFalse(protects_system("golpista.com.br"))
+
+    def test_a_list_too_big_for_the_memory_is_refused(self) -> None:
+        self.files.update(self._fetch)
+        with mock.patch.object(dns_filter, "_MAX_DOMAINS", 62_100):
+            status = self.files.update(self._fetch)
+        self.assertEqual((len(status["failures"]), status["domains"]), (1, 62_200))
+
+    def test_broken_downloads_are_refused_without_stopping_the_others(self) -> None:
+        body = b"inteiro.example\nloja.exemplo.com.br"
+
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_args: object) -> None:
+                pass
+
+            def do_GET(self) -> None:  # noqa: N802
+                if self.path == "/lixo":
+                    self.wfile.write(b"\x00\xff\r\n")
+                    return
+                self.send_response(200)
+                if self.path == "/partes":
+                    self.send_header("Transfer-Encoding", "chunked")
+                elif self.path != "/sem-tamanho":
+                    self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write({"/partes": b"ff\r\nabc", "/cortado": body[:-3]}.get(self.path, body))
+
+        _Handler.protocol_version = "HTTP/1.0"
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        base = f"http://127.0.0.1:{server.server_port}"
+        self.assertEqual(dns_filter._download(f"{base}/certo"), body.decode())
+        self.assertEqual(dns_filter._download(f"{base}/sem-tamanho"), "inteiro.example\n", "a última pode ter sido cortada")
+        for path in ("cortado", "partes", "lixo"):
+            with self.subTest(path), self.assertRaises((OSError, ValueError)):
+                dns_filter._download(f"{base}/{path}")
+        with mock.patch.object(dns_filter, "_DOWNLOAD_SECONDS", -1), self.assertRaises(TimeoutError):
+            dns_filter._download(f"{base}/certo")
 
     def test_failed_or_shrunken_list_keeps_previous_version(self) -> None:
         first = self.files.update(self._fetch)

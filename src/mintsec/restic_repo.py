@@ -19,6 +19,7 @@ import threading
 import urllib.parse
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +41,18 @@ _EXIT_PARTIAL = 3  # alguns arquivos de origem não puderam ser lidos; a cópia 
 _WATCH_SECONDS = 1.0
 _ADDED_RE = re.compile(r"^Would add to the repository: .*?(?:\(([\d.]+)\s+(\w+)\s+stored\))?$", re.MULTILINE)
 _UNITS = {"B": 1, "KiB": 1024, "MiB": 1024**2, "GiB": 1024**3, "TiB": 1024**4}
+_MAX_CLOCK_ERROR = timedelta(days=1)
+# Só com estas conclusões o restic afirma que há dano; outras falhas são da conferência, não do destino
+_DAMAGE_RE = re.compile(r"^Fatal: (?:repository contains errors|LoadIndex returned errors)", re.MULTILINE)
+# No fim da linha: o nome de um arquivo pode conter estas palavras
+_DISK_FULL_RE = re.compile(r"^(?!.*xattr).*: no space left on device$", re.MULTILINE | re.IGNORECASE)
+_NO_ACCESS_RE = re.compile(r": (?:permission denied|operation not permitted|read-only file system)$", re.MULTILINE)
+_VERIFIED_SAMPLE = "256M"  # conteúdo sorteado que é relido a cada conferência
+# Linhas do restic que não explicam a falha: novas tentativas, totais e o rastro interno do programa
+_NOISE_RE = re.compile(
+    r"retrying after|\.(?:s|go):\d+$|^(?:runtime|main|github\.com|golang\.org)[./]"
+    r"|^Fatal: (?:There were \d+ errors|repository contains errors)"
+)
 _PARTIAL_FILE_RE = re.compile(r"^[0-9a-f]{64}-tmp-\d+$")
 
 
@@ -57,6 +70,23 @@ class DestinationUnavailable(BackupError):
 
 class WrongPassword(BackupError):
     pass
+
+
+class DestinationBusy(BackupError):
+    """Outro computador ou programa está usando o destino agora."""
+
+    def __init__(self) -> None:
+        super().__init__("O destino das cópias está em uso por outro computador ou programa. Tente de novo em alguns minutos.")
+
+
+class DestinationDamaged(BackupError):
+    """Há arquivos estragados ou faltando no destino: uma cópia feita sobre eles não voltaria inteira."""
+
+    def __init__(self, detail: str) -> None:
+        super().__init__(
+            "O destino das cópias está danificado, e nada foi gravado nele. Escolha uma pasta nova, de preferência em "
+            f"outro disco, e guarde a atual: o que não foi atingido ainda pode ser recuperado. Detalhe: {detail}"
+        )
 
 
 class SuspiciousChanges(BackupError):
@@ -108,6 +138,16 @@ def public_name(repo: str) -> str:
 
 def is_pinned(snapshot: dict[str, Any]) -> bool:
     return PINNED_TAG in (snapshot.get("tags") or [])
+
+
+def is_from_the_future(snapshot: dict[str, Any]) -> bool:
+    """Feita com o relógio adiantado."""
+    at = parse_timestamp(snapshot["time"])
+    return at is not None and at > datetime.now().astimezone() + _MAX_CLOCK_ERROR
+
+
+def is_disk_full(errors: str) -> bool:
+    return _DISK_FULL_RE.search(errors) is not None
 
 
 def identity(snapshot: dict[str, Any]) -> str:
@@ -195,14 +235,20 @@ class ResticRepository:
     def _checked(self, command: str, *args: str, failure: str, **kwargs: Any) -> CommandResult:
         res = self.run(command, *args, **kwargs)
         if res.returncode != 0:
-            if "wrong password" in res.stderr.lower():
-                raise WrongPassword("Senha das cópias incorreta.")
-            if "no space left on device" in res.stderr.lower():
-                raise BackupError(
-                    "O disco do destino está cheio até para esta operação. Libere alguns MB nele e tente de novo."
-                )
+            self._raise_known_cause(res)
             raise BackupError(f"{failure}: {last_line(res.stderr)}")
         return res
+
+    @staticmethod
+    def _raise_known_cause(res: CommandResult) -> None:
+        if "wrong password" in res.stderr.lower():
+            raise WrongPassword("Senha das cópias incorreta.")
+        if is_disk_full(res.stderr):
+            raise BackupError(
+                "O disco do destino está cheio até para esta operação. Libere alguns MB nele e tente de novo."
+            )
+        if "already locked" in res.stderr:
+            raise DestinationBusy
 
     def is_prepared(self) -> bool:
         """Indica se o destino em disco já contém um repositório."""
@@ -225,6 +271,35 @@ class ResticRepository:
             return int(json.loads(res.stdout).get("version", 1))
         except (ValueError, AttributeError):
             return 1
+
+    def verify(self, *, cancel_event: threading.Event | None = None, background: bool = False) -> None:
+        """Confere se tudo o que as cópias usam está no destino e relê uma amostra do conteúdo.
+
+        O restic reaproveita o que já foi guardado sem olhar se continua lá: sem isto, a cópia seguinte a um
+        defeito no disco terminaria sem erros e não voltaria inteira. Pela rede, a leitura sairia cara.
+        """
+        if self.remote:
+            return
+        extra: dict[str, Any] = {"cancel_event": cancel_event or threading.Event(), "background": background}
+        res = self.run("check", f"--read-data-subset={_VERIFIED_SAMPLE}", **extra)
+        if "repository having size 0" in res.stderr:
+            # Sem dados não há amostra: está vazio, como antes da primeira cópia, ou perdeu o índice
+            res = self.run("check", **extra)
+        if res.cancelled:
+            raise BackupCancelled("Cópia cancelada.")
+        if res.returncode == 0:
+            return
+        if not self.is_prepared():
+            raise DestinationUnavailable("O destino das cópias foi desconectado durante a conferência. Nada foi gravado.")
+        try:
+            self._raise_known_cause(res)
+        except DestinationBusy:
+            return  # a cópia pode ser feita ao mesmo tempo; só a conferência exige exclusividade
+        if _NO_ACCESS_RE.search(res.stderr):
+            raise BackupError(f"Falta permissão para usar o destino das cópias: {last_line(res.stderr)}")
+        if res.returncode == 1 and _DAMAGE_RE.search(res.stderr):
+            raise DestinationDamaged(last_line(res.stderr))
+        raise BackupError(f"A conferência do destino das cópias não terminou, e nada foi gravado: {last_line(res.stderr)}")
 
     def create(self) -> None:
         if not self.remote:
@@ -446,12 +521,16 @@ class ResticRepository:
         """Cópias em ordem de data. ``only_ours``: feitas pelo NodusGuard neste computador."""
         ours = ["--tag", SNAPSHOT_TAG, "--host", self.host] if only_ours else []
         res = self._checked("snapshots", "--json", *ours, failure="Falha ao listar cópias", timeout=300.0)
-        return sorted(json.loads(res.stdout or "[]") or [], key=lambda item: parse_timestamp(item["time"]))
+        found = json.loads(res.stdout or "[]") or []
+        if not found and 'Ignoring "' in res.stderr:
+            raise DestinationDamaged(last_line(res.stderr))  # há cópias, mas nenhuma pôde ser lida
+        return sorted(found, key=lambda item: parse_timestamp(item["time"]))
 
-    def expired(self, keep_counts: dict[str, int], *, keep: set[str]) -> list[str]:
+    def expired(self, keep_counts: dict[str, int], *, keep: set[str], ignored: int = 0) -> list[str]:
         """Cópias deste computador que a regra dispensa; as fixadas e ``keep`` (``identity``) nunca entram.
 
-        Não olha para as de outros programas ou computadores.
+        Não olha para as de outros programas ou computadores. ``ignored``: quantas têm data no futuro e já
+        foram compensadas em ``keep_counts``.
         """
         rules = [arg for period, count in keep_counts.items() if count > 0 for arg in (f"--keep-{period}", str(count))]
         if not rules:
@@ -471,6 +550,13 @@ class ResticRepository:
         )
         # Com --dry-run o restic pode acrescentar texto depois do JSON
         groups, _end = json.JSONDecoder().raw_decode(res.stdout.strip() or "[]")
+        if not ignored:
+            known = [item for group in groups for kind in ("keep", "remove") for item in group.get(kind) or []]
+            future = sum(map(is_from_the_future, known))
+            if future:
+                # A regra guarda as mais novas pela data: as do futuro não podem ocupar a vaga das verdadeiras
+                raised = {period: count + future for period, count in keep_counts.items() if count > 0}
+                return self.expired(raised, keep=keep, ignored=future)
         removable = [item for group in groups for item in group.get("remove") or []]
         return [str(item["id"]) for item in removable if identity(item) not in keep and not is_pinned(item)]
 
@@ -504,6 +590,11 @@ class ResticRepository:
         return sorted(items, key=lambda item: (item["type"] != "dir", str(item["name"]).casefold()))
 
 
+def error_lines(text: str) -> list[str]:
+    """As linhas que explicam a falha ou, se nenhuma explicar, todas."""
+    lines = [public_name(line.strip()) for line in text.splitlines() if line.strip()]
+    return [line for line in lines if not _NOISE_RE.search(line)] or lines or ["sem detalhes"]
+
+
 def last_line(text: str) -> str:
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
-    return public_name(lines[-1]) if lines else "sem detalhes"
+    return error_lines(text)[-1]

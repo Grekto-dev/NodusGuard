@@ -282,6 +282,71 @@ class QuarantineTests(_Case):
         out = self.svc.restore_quarantined(item.item_id, destination_path=self.root / "volta")
         self.assertEqual(out.read_bytes(), _BAIT)
 
+    def test_other_names_of_the_file_are_reported_and_left_untouched(self) -> None:
+        path, pending_id = self._detected()
+        other, copy = self.files / "outro-nome", self.files / "copia"
+        os.link(path, other)
+        copy.write_bytes(_BAIT)
+        mode = other.stat().st_mode
+        self.assertEqual(self.svc.count_other_names([path, copy]), 1)
+        self.assertEqual(self.svc.count_other_names([path, other]), 0, "os dois serão levados")
+        item = self.svc.quarantine_file(path, detection_name="x", confirmed=True, pending_id=pending_id)
+        self.assertFalse(path.exists())
+        self.assertEqual((other.stat().st_mode, other.stat().st_nlink, other.read_bytes()), (mode, 1, _BAIT))
+        self.assertEqual(self.svc.restore_quarantined(item.item_id).read_bytes(), _BAIT)
+        self.assertEqual(other.stat().st_mode, mode)
+
+    def test_other_names_survive_a_failure_to_copy(self) -> None:
+        path, _pending = self._detected()
+        os.link(path, self.files / "outro-nome")
+        with mock.patch.object(antimalware.shutil, "copyfile", side_effect=OSError(28, "sem espaço")):
+            with self.assertRaises(OSError):
+                self.svc.quarantine_file(path, detection_name="x", confirmed=True)
+        self.assertEqual((path.read_bytes(), self.svc.list_quarantine()), (_BAIT, []))
+
+    def test_restoring_never_follows_a_folder_that_became_a_link(self) -> None:
+        path, _pending = self._detected()
+        folder = path.parent
+        deep = folder / "a" / "b"
+        deep.mkdir(parents=True)
+        target = deep / "arquivo"
+        target.write_bytes(_BAIT)
+        item = self.svc.quarantine_file(target, detection_name="x", confirmed=True)
+        private = self.root / "privado"
+        (private / "b").mkdir(parents=True)
+        deep.rmdir()
+        (folder / "a").rmdir()
+        (folder / "a").symlink_to(private)
+        for chosen in (None, item.original_path):
+            with self.assertRaisesRegex(PermissionError, "virou um atalho"):
+                self.svc.restore_quarantined(item.item_id, destination_path=chosen)
+        self.assertEqual(list((private / "b").iterdir()), [])
+        out = self.svc.restore_quarantined(item.item_id, destination_path=self.root / "volta")
+        self.assertEqual(out.read_bytes(), _BAIT)
+
+    def test_items_from_older_versions_still_restore_through_a_link(self) -> None:
+        path, _pending = self._detected()
+        shortcut = self.root / "Documentos"
+        shortcut.symlink_to(path.parent.parent)
+        item = self.svc.quarantine_file(path, detection_name="x", confirmed=True)
+        index = json.loads(self.svc.quarantine_index_path.read_text())
+        old = index["items"][0]
+        del old["has_real_path"]
+        old["original_path"] = str(shortcut / path.parent.name / path.name)
+        self.svc.quarantine_index_path.write_text(json.dumps(index))
+        self.svc.restore_quarantined(item.item_id)
+        self.assertEqual(path.read_bytes(), _BAIT)
+
+    def test_a_folder_that_was_already_a_link_still_restores(self) -> None:
+        path, _pending = self._detected()
+        shortcut = self.root / "atalho"
+        shortcut.symlink_to(path.parent)
+        self.assertEqual(self.svc.count_other_names([path, shortcut / path.name]), 0)
+        os.link(path, self.root / "outro")
+        self.assertEqual(self.svc.count_other_names([path, shortcut / path.name]), 1, "o mesmo nome, por dois caminhos")
+        item = self.svc.quarantine_file(shortcut / path.name, detection_name="x", confirmed=True)
+        self.assertEqual(self.svc.restore_quarantined(item.item_id), path.resolve())
+
     def test_restoring_over_a_folder_is_refused(self) -> None:
         path, _pending = self._detected()
         item = self.svc.quarantine_file(path, detection_name="x", confirmed=True)

@@ -8,6 +8,8 @@ from pathlib import Path
 
 from mintsec.auth import AuthorizationError, CallerAuthorizer, validate_polkit_policy
 from mintsec.packaging import PackageInspector, parse_apt_policy_origin
+from mintsec.services.daemon import _check_options
+from mintsec.services.firewall import _validate_new_source, _validate_rule_inputs, _validate_source_cidr
 
 
 class PackagingAndAuthTests(unittest.TestCase):
@@ -66,6 +68,34 @@ class PackagingAndAuthTests(unittest.TestCase):
             uid_restricted.require("org.mintsecurity.module.toggle", caller_uid=1000)
         res = uid_restricted.require("org.mintsecurity.module.toggle", caller_uid=0)
         self.assertTrue(res.authorized)
+
+
+
+class ExternalOptionsTests(unittest.TestCase):
+    """O que chega de outros programas pelo barramento do sistema."""
+
+    def test_only_the_exact_type_of_each_option_is_accepted(self) -> None:
+        good = {"limits": {}, "exclusions": ["/a"], "realtime_opt_in": True}
+        self.assertEqual(_check_options("antimalware", good), good)
+        for module, options in (
+            ("antimalware", {"exclusions": "/etc"}), ("antimalware", {"exclusions": [None]}),
+            ("antimalware", {"realtime_opt_in": "-x"}), ("antimalware", {"limits": None}),
+            ("firewall", {"apply_essential_rules": 1}), ("recovery", {"keep": []}), ("recovery", {"limit_gb": True}),
+            ("network", {"is_home": "não"}), ("browsing", {"x": 1}), ("firewall", ["apply_essential_rules"]),
+            ("firewall", {"_preauthorized": True}),
+        ):  # fmt: skip
+            with self.subTest(module=module, options=options), self.assertRaises(ValueError):
+                _check_options(module, options)
+
+    def test_the_whole_internet_is_not_a_local_network(self) -> None:
+        for source in ("0.0.0.0/0", "::/0", "10.0.0.0/0", "128.0.0.0/1", "2000::/3"):
+            with self.subTest(source), self.assertRaises(ValueError):
+                _validate_new_source(source)
+        for source in ("192.168.0.0/24", "10.0.0.0/8", "fd00::/8", "fe80::/10"):
+            self.assertEqual(_validate_new_source(source), source)
+        self.assertEqual(_validate_source_cidr("0.0.0.0/0"), "0.0.0.0/0", "uma regra antiga precisa poder ser removida")
+        with self.assertRaises(ValueError):
+            _validate_rule_inputs("in", "\u0661", "ALLOW")
 
 
 if __name__ == "__main__":

@@ -998,6 +998,7 @@ class ScansPage(Gtk.Box):
             self.app_window,
             file_path=display_path(finding.path),
             detection_name=finding.detection_name,
+            other_names=self.app_window.controller.antimalware.count_other_names([finding.path]),
         ):
             try:
                 self.app_window.controller.antimalware.quarantine_file(
@@ -1014,11 +1015,15 @@ class ScansPage(Gtk.Box):
             self.app_window.refresh_all(force=False)
 
     def _on_restore_item(self, item: Any) -> None:
-        restored = restore_quarantine_interactive(
-            self.app_window,
-            service=self.app_window.controller.antimalware,
-            item=item,
-        )
+        try:
+            restored = restore_quarantine_interactive(
+                self.app_window,
+                service=self.app_window.controller.antimalware,
+                item=item,
+            )
+        except (OSError, RuntimeError, KeyError) as exc:
+            self.app_window.show_error(exc, operation=tr("quar.restore_title"))
+            return
         if restored is not None:
             self.scan_status_lbl.set_text(tr("scans.restored_status", path=display_path(restored)))
             self.app_window.refresh_all(force=False)

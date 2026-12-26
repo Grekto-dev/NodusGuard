@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-26
+
+### Added
+- **The backup destination is checked before each copy**: if a file there is missing or damaged, the backup stops before writing or deleting anything and tells you what to do. Before, a copy made on a failing disk could end without errors and not be fully recoverable. The structure is always checked, and up to 256 MB of random content is read again. Remote destinations are only checked when you test them.
+- The ransomware watch can now pause a program that writes the scrambled files to another folder, if it was also seen reading the originals. A program that reads each file whole and closes it before writing is still only reported.
+
+### Security
+- A file with other names on the disk (hard links) no longer has the permissions of those names changed when it goes to quarantine, and you are told that they exist.
+- Restoring from quarantine is refused if a folder in the original path has been replaced by a link. You can choose another destination.
+- **A block list can no longer take down all sites under a country domain** such as `com.br` or `co.uk`, or block the name NodusGuard uses to test its own filter. Incomplete downloads are refused, because a domain cut in half would block a different site.
+- The administrator services only accept the exact type of each option, and new "local network" rules no longer accept ranges that cover much of the internet.
+
+### Fixed
+- Copies dated in the future, made while the clock was wrong, no longer take the place of the real ones when old copies are cleaned up.
+- The backup destination is no longer followed by the ransomware watch, which could mistake a backup for an attack.
+- A recovery that does not fit no longer leaves the disk full.
+- One block list with an invalid response no longer stops the others from being updated.
+- When restoring from quarantine fails, the reason is now shown.
+- Backup errors show the cause instead of internal details.
+
 ## [0.5.0] - 2026-12-26
 
 ### Added

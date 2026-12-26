@@ -51,6 +51,8 @@ _UPSTREAM = "upstream.conf"
 _EXCEPTIONS = "exceptions.json"
 _STATUS = "status.json"
 _MAX_LIST_BYTES = 30_000_000
+_MAX_DOMAINS = 1_000_000  # hoje são 270 mil; cada milhão ocupa uns 80 MB no dnsmasq
+_DOWNLOAD_SECONDS = 180.0  # o systemd dá 10 minutos para as três listas
 _MIN_KEPT_RATIO = 0.5
 _POLL_SECONDS = 1.0
 _FULL_CHECK_SECONDS = 30.0
@@ -69,8 +71,14 @@ NEVER_BLOCK = frozenset(
     {
         "archive.ubuntu.com", "clamav.net", "debian.org", "github.com", "githubusercontent.com",
         "google.com", "launchpad.net", "linuxmint.com", "mozilla.org", "ubuntu.com",
+        "nodusguard.internal",  # onde fica o CANARY_DOMAIN: bloqueado, o filtro pareceria quebrado
     }
 )  # fmt: skip
+
+# Categorias de país, como com.br e co.uk: bloquear uma tiraria do ar todos os sites registrados nela
+_REGISTRY_RE = re.compile(r"^(?:[a-z0-9-]+\.br|(?:ac|co|com|edu|go|gob|gouv|gov|gub|mil|ne|net|or|org)\.[a-z]{2})\Z")
+# Têm o mesmo formato, mas são domínios comuns que as listas bloqueiam de propósito
+_NOT_REGISTRIES = frozenset({"co.cc", "co.gp", "edu.eu", "go.ly"})
 
 
 @dataclass(frozen=True)
@@ -108,6 +116,8 @@ def parse_domains(text: str) -> set[str]:
         name = (fields[1] if len(fields) == 2 and fields[0] in ("0.0.0.0", "127.0.0.1") else fields[0]).lower()
         if DOMAIN_RE.match(name) and not name.replace(".", "").isdigit():
             domains.add(name)
+            if len(domains) > _MAX_DOMAINS:
+                raise ValueError("lista com domínios demais")
     return domains
 
 
@@ -117,7 +127,9 @@ def _parents(domain: str) -> Iterable[str]:
 
 
 def protects_system(domain: str) -> bool:
-    """Bloquear este domínio atingiria um dos serviços essenciais ou parte dele?"""
+    """Bloquear este domínio atingiria um serviço essencial, parte dele ou os sites de um país?"""
+    if _REGISTRY_RE.match(domain) and domain not in _NOT_REGISTRIES:
+        return True
     return any(parent in NEVER_BLOCK for parent in _parents(domain)) or any(
         essential.endswith(f".{domain}") for essential in NEVER_BLOCK
     )
@@ -185,13 +197,29 @@ def _read_json(path: Path, default: Any) -> Any:
 
 
 def _download(url: str) -> str:
-    import urllib.request  # só quando há rede a usar: carrega vários MB
+    import http.client  # só quando há rede a usar: carregam vários MB
+    import urllib.request
 
     request = urllib.request.Request(url, headers={"User-Agent": "NodusGuard"})
-    with urllib.request.urlopen(request, timeout=60) as response:  # noqa: S310 - endereços fixos https
-        data = response.read(_MAX_LIST_BYTES + 1)
-    if len(data) > _MAX_LIST_BYTES:
-        raise ValueError("Lista de bloqueio maior que o esperado.")
+    deadline = time.monotonic() + _DOWNLOAD_SECONDS
+    data = bytearray()
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:  # noqa: S310 - endereços fixos https
+            if url.startswith("https:") and not response.url.startswith("https:"):
+                raise ValueError("a lista foi desviada para um endereço sem criptografia")
+            while chunk := response.read1(1 << 16):
+                data += chunk
+                if len(data) > _MAX_LIST_BYTES:
+                    raise ValueError("Lista de bloqueio maior que o esperado.")
+                if time.monotonic() > deadline:
+                    raise TimeoutError("a lista demorou demais para chegar")
+            # O último domínio, cortado, bloquearia outro site: exemplo.com.br viraria exemplo.com
+            if response.length:
+                raise ValueError("a lista chegou incompleta")
+            if response.length is None:  # o servidor não disse o tamanho: só valem linhas terminadas
+                del data[data.rfind(b"\n") + 1 :]
+    except http.client.HTTPException as exc:
+        raise OSError(f"resposta inválida do servidor ({type(exc).__name__})") from exc
     return data.decode("utf-8", "replace")
 
 
@@ -248,6 +276,8 @@ class FilterFiles:
                 new = {d for d in parse_domains(fetch(source.url)) if not protects_system(d)}
                 if len(new) < max(source.minimum, len(old) * _MIN_KEPT_RATIO):
                     raise ValueError(f"lista com apenas {len(new)} domínios")
+                if sum(map(len, by_category.values())) + len(new) > _MAX_DOMAINS:
+                    raise ValueError("lista com domínios demais")
             except (OSError, ValueError) as exc:
                 failures.append(f"{source.category}: {exc}")
                 new = old

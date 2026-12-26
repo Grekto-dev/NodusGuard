@@ -133,11 +133,15 @@ class QuarantinePage(Gtk.Box):
         return card
 
     def _on_restore(self, item: Any) -> None:
-        restored = restore_quarantine_interactive(
-            self.app_window,
-            service=self.app_window.controller.antimalware,
-            item=item,
-        )
+        try:
+            restored = restore_quarantine_interactive(
+                self.app_window,
+                service=self.app_window.controller.antimalware,
+                item=item,
+            )
+        except (OSError, RuntimeError, KeyError) as exc:
+            self.app_window.show_error(exc, operation=tr("quar.restore_title"))
+            return
         if restored is not None:
             self.status_lbl.set_text(tr("scans.restored_status", path=display_path(restored)))
             self._last_sig = None

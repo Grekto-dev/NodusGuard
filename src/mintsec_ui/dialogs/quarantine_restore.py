@@ -21,12 +21,16 @@ def confirm_quarantine(
     *,
     file_path: str,
     detection_name: str,
+    other_names: int = 0,
 ) -> bool:
-    """Confirma mudança do item suspeito para a quarentena."""
+    """Confirma mudança do item suspeito para a quarentena; ``other_names`` ficarão no lugar."""
+    summary = tr("quar.confirm_summary", name=Path(file_path).name)
+    if other_names:
+        summary += "\n\n" + tr("quar.other_names", count=other_names)
     return ask_action_confirmation(
         parent,
         title=tr("quar.confirm_title"),
-        summary=tr("quar.confirm_summary", name=Path(file_path).name),
+        summary=summary,
         actor=tr("quar.confirm_actor"),
         evidence=tr("quar.confirm_evidence", det=detection_name, path=file_path),
         confirm_label=tr("quar.confirm_label"),

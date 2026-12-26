@@ -14,6 +14,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 from mintsec import document_watch
@@ -42,6 +43,17 @@ for index, path in enumerate(sys.argv[1:]):
     with open(new + ".w", "wb", buffering=0) as handle:
         handle.write(os.urandom(6000)); time.sleep(0.03); handle.write(os.urandom(6000))
     os.rename(new + ".w", new); os.unlink(path)
+time.sleep(60)
+"""
+
+_TO_ANOTHER_FOLDER = """
+import os, sys, time
+out = sys.argv[1]
+for index, path in enumerate(sys.argv[2:]):
+    with open(path, "rb") as source, open(f"{out}/{index}.bin", "wb", buffering=0) as handle:
+        size = len(source.read()) + 40
+        handle.write(b"\\x01" + os.urandom(size // 2)); time.sleep(0.03); handle.write(os.urandom(size // 2))
+    os.unlink(path)
 time.sleep(60)
 """
 
@@ -99,10 +111,10 @@ class WatcherCase(unittest.TestCase):
         self.watcher.start([str(self.docs)])
         self.assertTrue(self.watcher.ready.wait(5))
 
-    def _launch(self, script: str, *args: str) -> subprocess.Popen:
+    def _launch(self, script: str, *args: str, **options: Any) -> subprocess.Popen:
         path = self.root / "roteiro.py"
         path.write_text(textwrap.dedent(script))
-        process = subprocess.Popen([sys.executable, str(path), *args])
+        process = subprocess.Popen([sys.executable, str(path), *args], **options)
 
         def _end() -> None:
             process.kill()
@@ -187,6 +199,82 @@ class WatcherTests(WatcherCase):
             path.unlink()
         self.assertTrue(self.reported.wait(5))
         self.assertFalse(self.reports[0].is_certain, "sinal mais fraco: avisa, mas não pausa sozinho")
+
+    def test_pauses_who_reads_the_originals_and_writes_elsewhere(self) -> None:
+        self.config.update(pause_policy="auto_pause")
+        out = self.docs / "saida"
+        out.mkdir()
+        self._watch()
+        attack = self._launch(_TO_ANOTHER_FOLDER, str(out), *map(str, self.files))
+        self.assertTrue(self.reported.wait(10))
+        self.assertEqual(process_state(attack.pid), "T")
+        self.assertGreater(self._intact(), 20)
+
+    def test_still_warns_when_the_replacements_are_taken_away_at_once(self) -> None:
+        out = self.docs / "saida"
+        out.mkdir()
+        self._watch()
+        script = _TO_ANOTHER_FOLDER.replace("time.sleep(60)", "import shutil; shutil.rmtree(out); time.sleep(60)")
+        script = script.replace('open(path, "rb") as source, open(', 'open(path, "rb", buffering=0) as source: data = source.read()\n    with open(')
+        script = script.replace("len(source.read())", "len(data)")
+        self._launch(script, str(out), *map(str, self.files[:8]))
+        self.assertTrue(self.reported.wait(5), "os documentos se perderam do mesmo jeito")
+
+    def test_the_backup_destination_is_not_watched(self) -> None:
+        repo = self.docs / "copias"
+        (repo / "data").mkdir(parents=True)
+        self.watcher.start([str(self.docs)], ignored=str(repo))
+        self.assertTrue(self.watcher.ready.wait(5))
+        (repo / "data" / "ab").mkdir()
+        time.sleep(0.2)
+        for index, path in enumerate(self.files):
+            (repo / "data" / "ab" / f"{index:064x}").write_bytes(_noise(9000))
+            path.unlink()
+        self.assertFalse(self.reported.wait(3))
+
+    def test_who_reads_mostly_documents_that_stay_is_not_replacing_them(self) -> None:
+        backup, attack = document_watch.ProcessRef(1, 1), document_watch.ProcessRef(2, 1)
+        sampler = document_watch._WriterSampler()
+        sampler._readers = {f"/d/{n}.txt": {backup} | ({attack} if n < 4 else set()) for n in range(12)}
+        lost = {f"/d/{n}.txt" for n in range(3)}
+        self.assertEqual(sampler.replacers_of(lost, [backup, attack]), [attack])
+
+    def test_a_known_backup_program_is_only_reported(self) -> None:
+        self.config.update(pause_policy="auto_pause")
+        out = self.docs / "saida"
+        out.mkdir()
+        self._watch()
+        script = "open('/proc/self/comm', 'w').write('restic')\n" + _TO_ANOTHER_FOLDER
+        backup = self._launch(script, str(out), *map(str, self.files))
+        self.assertTrue(self.reported.wait(10))
+        self.assertNotEqual(process_state(backup.pid), "T")
+
+    def test_an_encrypted_vault_receiving_documents_is_not_paused(self) -> None:
+        """O cofre grava os arquivos cifrados, mas quem lê e apaga os originais é o gerenciador de arquivos."""
+        self.config.update(pause_policy="auto_pause")
+        out = self.docs / "cofre"
+        out.mkdir()
+        self._watch()
+        vault = self._launch(
+            """
+            import os, sys, time
+            for index, _line in enumerate(sys.stdin):
+                with open(f"{sys.argv[1]}/{index}.c9r", "wb", buffering=0) as handle:
+                    handle.write(b"\\x01" + os.urandom(4000)); time.sleep(0.03); handle.write(os.urandom(4000))
+            time.sleep(60)
+            """,
+            str(out),
+            stdin=subprocess.PIPE,
+        )
+        for path in self.files:
+            path.read_bytes()
+            vault.stdin.write(b"x\n")
+            vault.stdin.flush()
+            time.sleep(0.04)
+            path.unlink()
+        self.assertTrue(self.reported.wait(5), "o aviso continua")
+        self.assertNotEqual(process_state(vault.pid), "T")
+        vault.stdin.close()
 
     def test_renaming_or_moving_good_documents_is_ignored(self) -> None:
         self._watch()

@@ -32,10 +32,15 @@ from mintsec.backup_plan import (
 from mintsec.restic_repo import (
     BackupCancelled,
     BackupError,
+    DestinationDamaged,
+    DestinationUnavailable,
+    ResticRepository,
     SpaceLimitReached,
     SuspiciousChanges,
     WrongPassword,
     folder_size,
+    is_disk_full,
+    is_from_the_future,
     public_name,
 )
 from mintsec.runner import CommandResult
@@ -170,7 +175,118 @@ class PlanTests(unittest.TestCase):
 
 
 @unittest.skipUnless(shutil.which("restic"), "restic ausente")
+class DamagedDestinationTests(BackupCase):
+    """O destino estragou por defeito no disco ou por outro programa: nunca dizer que a cópia está boa."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        for index in range(4):
+            self._write(f"foto{index}.bin", mib=2)
+        self.svc.init_repository(password=PASSWORD)
+        self.svc.backup_now(password=PASSWORD)
+
+    def _largest_pack(self) -> Path:
+        return max((p for p in (self.repo / "data").rglob("*") if p.is_file()), key=lambda p: p.stat().st_size)
+
+    def _assert_refused(self) -> None:
+        before = {p: p.stat().st_mtime_ns for p in self.repo.rglob("*") if p.is_file() and "locks" not in p.parts}
+        self._write("novo.txt", text="novo")
+        with self.assertRaisesRegex(DestinationDamaged, "está danificado") as caught:
+            self.svc.backup_now(password=PASSWORD)
+        self.assertNotRegex(str(caught.exception), r"\.(s|go):\d+$", "o motivo precisa fazer sentido")
+        after = {p: p.stat().st_mtime_ns for p in self.repo.rglob("*") if p.is_file() and "locks" not in p.parts}
+        self.assertEqual(after, before, "nada é gravado nem apagado")
+
+    def test_a_missing_file_stops_the_copy(self) -> None:
+        self._largest_pack().unlink()
+        self._assert_refused()
+
+    def test_a_single_wrong_byte_stops_the_copy(self) -> None:
+        pack = self._largest_pack()
+        data = bytearray(pack.read_bytes())
+        data[len(data) // 2] ^= 1
+        pack.chmod(0o600)
+        pack.write_bytes(data)
+        self._assert_refused()
+        with self.assertRaisesRegex(BackupError, "Falha na verificação"):
+            self.svc.test_restore(password=PASSWORD)
+
+    def test_a_missing_index_stops_the_copy(self) -> None:
+        for path in (self.repo / "index").iterdir():
+            path.unlink()
+        self._assert_refused()
+
+    def test_unreadable_copies_are_not_shown_as_none(self) -> None:
+        for path in (self.repo / "snapshots").iterdir():
+            path.chmod(0o600)
+            path.write_bytes(path.read_bytes()[:40])
+        with self.assertRaises(DestinationDamaged):
+            self.svc.list_snapshots(password=PASSWORD)
+
+    def test_a_destination_in_use_by_another_computer_is_not_damaged(self) -> None:
+        repo = self.svc._repository(PASSWORD)
+        busy = CommandResult((), 11, "", "unable to create lock in backend: repository is already locked by PID 1")
+        with mock.patch.object(repo, "run", return_value=busy):
+            repo.verify()
+
+    def test_a_failed_check_is_not_called_damage(self) -> None:
+        repo = self.svc._repository(PASSWORD)
+        cases = (
+            ("open /r/locks/1-tmp-2: permission denied", 1, "Falta permissão"),
+            ("pack 1: open /r/a: permission denied\nFatal: repository contains errors", 1, "Falta permissão"),
+            ("unable to create lock in backend: write /r/locks/1: no space left on device", 1, "está cheio"),
+            ("", -15, "não terminou"),
+            ("fatal error: runtime: out of memory", 2, "não terminou"),
+        )
+        for stderr, code, message in cases:
+            with self.subTest(message=message, code=code):
+                with mock.patch.object(repo, "run", return_value=CommandResult((), code, "", stderr)):
+                    with self.assertRaisesRegex(BackupError, message) as caught:
+                        repo.verify()
+                self.assertNotIsInstance(caught.exception, DestinationDamaged)
+        gone = CommandResult((), 1, "", "Fatal: repository contains errors")
+        with mock.patch.object(repo, "run", return_value=gone), mock.patch.object(repo, "is_prepared", return_value=False):
+            with self.assertRaises(DestinationUnavailable):
+                repo.verify()
+
+    def test_a_file_name_is_not_an_error_message(self) -> None:
+        name = "/a/no space left on device.txt"
+        self.assertFalse(is_disk_full(f"ignoring error for {name}: ciphertext verification failed"))
+        self.assertFalse(is_disk_full("ignoring error for /a: xattr.LSet /a user.x: no space left on device"))
+        self.assertTrue(is_disk_full("x\nignoring error for /a: write /a: no space left on device\nFatal: There were 1 errors"))
+
+    def test_no_room_to_recover_leaves_the_disk_as_it_was(self) -> None:
+        full = CommandResult((), 1, "", "ignoring error for /a: write /x/a: no space left on device\nFatal: There were 1 errors")
+        snapshot = self._ids()[0]
+        out = self.root / "volta"
+        with mock.patch.object(ResticRepository, "run", return_value=full):
+            with self.assertRaisesRegex(BackupError, "Não há espaço"):
+                self.svc.restore_files(
+                    snapshot_id=snapshot, paths=[str(self.docs)], destination_dir=out, password=PASSWORD
+                )
+        self.assertEqual(list(out.iterdir()), [])
+
+
+@unittest.skipUnless(shutil.which("restic"), "restic ausente")
 class CustomBackupTests(BackupCase):
+    def test_copies_dated_in_the_future_do_not_expel_the_real_ones(self) -> None:
+        self._write("a.txt", text="a")
+        self.svc.configure(retention="minimal")
+        self.svc.init_repository(password=PASSWORD)
+        self.svc.backup_now(password=PASSWORD)
+        self.svc.backup_now(password=PASSWORD)
+        real = set(self._ids())
+        repo = self.svc._repository(PASSWORD)
+        for year in (2090, 2091, 2092):
+            repo.run("backup", "--tag", "nodusguard", "--host", repo.host, "--time", f"{year}-01-01 10:00:00", str(self.docs))
+        for _round in range(3):
+            self.svc.backup_now(password=PASSWORD)
+        copies = repo.snapshots()
+        dates = [s for s in copies if not is_from_the_future(s)]
+        self.assertGreaterEqual(len(dates), 2, "a regra de duas cópias vale para as verdadeiras")
+        self.assertLessEqual(len(copies), 5 + 1, "a limpeza continua funcionando")
+        self.assertEqual(len(real), 2)
+
     def _stored(self) -> set[str]:
         latest = self.svc.latest_snapshot(password=PASSWORD).snapshot_id
         prefix = f"{self.docs}/"

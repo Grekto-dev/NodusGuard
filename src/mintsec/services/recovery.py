@@ -59,8 +59,11 @@ from mintsec.restic_repo import (
     SuspiciousChanges,
     WrongPassword,
     disk_reserve,
+    error_lines,
     folder_size,
     identity,
+    is_disk_full,
+    is_from_the_future,
     is_pinned,
     is_remote,
     last_line,
@@ -888,7 +891,10 @@ class RecoveryService(ModuleService):
         state = self._load_state()
         may_delete = self._can_delete() and state["when_full"] == "delete_oldest"
         ours = repo.snapshots(only_ours=True) if may_delete else []
-        removable = [str(s["id"]) for s in ours[:-1] if identity(s) != state["last_complete_id"] and not is_pinned(s)]
+        # A mais recente de verdade também fica, mesmo que outra tenha data no futuro
+        latest = {identity(s) for s in ours[-1:] + [s for s in ours if not is_from_the_future(s)][-1:]}
+        kept = latest | {state["last_complete_id"]}
+        removable = [str(s["id"]) for s in ours if identity(s) not in kept and not is_pinned(s)]
         if removable:
             # Só apaga histórico se, sem ele, a cópia nova couber. O restic soma só o conteúdo; índices e
             # blocos do disco também ocupam, e com arquivos pequenos a diferença passa de 20%
@@ -938,6 +944,7 @@ class RecoveryService(ModuleService):
         try:
             repo, compression = self._open(password)
             selected_repo = repo.repo
+            repo.verify(cancel_event=cancel_event, background=initiated_by == "schedule")  # antes de gravar ou apagar qualquer coisa
             if self._load_state()["writing"]:
                 repo.discard_unfinished()  # o aplicativo foi fechado no meio da cópia anterior
             limit = self._limit_bytes()
@@ -1205,7 +1212,9 @@ class RecoveryService(ModuleService):
         """
         repo = self._repository(password)
         repo.open()
-        check_res = repo.run("check", timeout=3600.0)
+        # A amostra só é possível se houver dados; pela rede, sairia cara
+        sample_size = [] if repo.remote or not repo.snapshots() else ["--read-data-subset=2G"]
+        check_res = repo.run("check", *sample_size, timeout=3600.0)
         if check_res.returncode != 0:
             result = f"Falha na verificação: {last_line(check_res.stderr)}"
             self._update_state(last_restore_test_at=now_iso(), last_restore_test_result=result)
@@ -1299,8 +1308,11 @@ class RecoveryService(ModuleService):
                     res = repo.run("restore", clean_snap_id, "--target", str(stage), *includes, cancel_event=cancel_event)
                     if res.cancelled:
                         raise BackupCancelled("Recuperação cancelada. Nada foi alterado na pasta de destino.")
+                    if is_disk_full(res.stderr):
+                        # Guardar o que voltou deixaria o disco cheio
+                        raise BackupError(f"Não há espaço em {display_path(dest)} para recuperar tudo. Nada foi gravado.")
                     if res.returncode != 0:
-                        problems += [line.strip() for line in res.stderr.splitlines() if line.strip()] or ["sem detalhes"]
+                        problems += error_lines(res.stderr)
                 if problems and not any(path.is_file() for path in stage.rglob("*")):
                     raise BackupError(f"Falha ao restaurar arquivos: {problems[0]}")
                 if problems:

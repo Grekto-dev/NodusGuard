@@ -20,15 +20,28 @@ from mintsec.services.antimalware import AUTO_UPDATE_ACTION
 from mintsec.services.catalog import SuiteController
 
 
-ENABLE_OPTION_ALLOWLIST: dict[str, frozenset[str]] = {
-    "antimalware": frozenset({"monitored_folders", "exclusions", "realtime_opt_in", "limits"}),
-    "firewall": frozenset({"apply_essential_rules"}),
-    "recovery": frozenset({"repo_path", "repo_type", *PLAN_DEFAULTS}),
-    "network": frozenset({"network_id", "is_home"}),
-    "browsing": frozenset(),
-    "isolation": frozenset(),
-    "rescue": frozenset(),
+# Opções aceitas de outros programas em cada módulo, e o tipo exato de cada uma
+ENABLE_OPTIONS: dict[str, dict[str, type]] = {
+    "antimalware": {"monitored_folders": list, "exclusions": list, "realtime_opt_in": bool, "limits": dict},
+    "firewall": {"apply_essential_rules": bool},
+    "recovery": {"repo_path": str, "repo_type": str, **{key: type(value) for key, value in PLAN_DEFAULTS.items()}},
+    "network": {"network_id": str, "is_home": bool},
 }
+
+
+def _check_options(module_id: str, options: Any) -> dict[str, Any]:
+    if not isinstance(options, dict):
+        raise ValueError("Parâmetro options_json deve ser um objeto JSON.")
+    expected = ENABLE_OPTIONS.get(module_id, {})
+    unknown = options.keys() - expected.keys()
+    if unknown:
+        raise ValueError(f"Opções não permitidas para {module_id}: {', '.join(sorted(unknown))}")
+    for key, value in options.items():
+        if type(value) is not expected[key] or (
+            isinstance(value, list) and not all(isinstance(entry, str) for entry in value)
+        ):
+            raise ValueError(f"Valor inválido para {key}.")
+    return dict(options)
 
 
 def _build_daemon_controller(*, use_system_state: bool = False) -> SuiteController:
@@ -110,7 +123,6 @@ class ModuleDBusService:
 
         service = controller.services[module_id]
         authorizer = controller.authorizer
-        allowed_keys = ENABLE_OPTION_ALLOWLIST.get(module_id, frozenset())
 
         class _Exported(dbus.service.Object):
             def __init__(inner_self) -> None:
@@ -148,13 +160,7 @@ class ModuleDBusService:
                         else "org.mintsecurity.module.toggle"
                     )
                     uid = _authorize_dbus_call(authorizer, bus_obj, action_id, sender)
-                    raw_opts = json.loads(options_json or "{}")
-                    if not isinstance(raw_opts, dict):
-                        raise ValueError("Parâmetro options_json deve ser um objeto JSON.")
-                    unknown = set(raw_opts.keys()) - allowed_keys
-                    if unknown:
-                        raise ValueError(f"Opções não permitidas para {module_id}: {', '.join(sorted(unknown))}")
-                    filtered: dict[str, Any] = {k: v for k, v in raw_opts.items() if k in allowed_keys}
+                    filtered = _check_options(module_id, json.loads(options_json or "{}"))
                     if module_id == "firewall":
                         filtered["caller_uid"] = uid
                         filtered["_preauthorized"] = True
@@ -289,6 +295,8 @@ class ModuleDBusService:
                     unknown = set(payload.keys()) - allowed
                     if unknown:
                         raise ValueError(f"Opções não permitidas em AllowAppPreset: {', '.join(sorted(unknown))}")
+                    if not isinstance(payload.get("lan_only"), bool | None):
+                        raise ValueError("Valor inválido para lan_only.")
                     res = service.allow_app_preset(
                         str(payload.get("preset_id", "")),
                         lan_only=payload.get("lan_only"),
@@ -350,6 +358,8 @@ class ModuleDBusService:
                     unknown = set(payload.keys()) - allowed
                     if unknown:
                         raise ValueError(f"Opções não permitidas em AllowCustomPorts: {', '.join(sorted(unknown))}")
+                    if not isinstance(payload.get("lan_only", True), bool):
+                        raise ValueError("Valor inválido para lan_only.")
                     raw_ports = payload.get("ports")
                     if not isinstance(raw_ports, list):
                         raise ValueError("Parâmetro ports deve ser uma lista.")
@@ -358,7 +368,7 @@ class ModuleDBusService:
                         ports=[str(p) for p in raw_ports],
                         direction=str(payload.get("direction", "in")),
                         protocol=str(payload.get("protocol", "both")),
-                        lan_only=bool(payload.get("lan_only", True)),
+                        lan_only=payload.get("lan_only", True),
                         source_cidr=payload.get("source_cidr"),
                         caller_uid=uid,
                         preauthorized=True,

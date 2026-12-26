@@ -31,6 +31,9 @@ _MIN_SAMPLE_INTERVAL = 0.005
 _MAX_SAMPLE_SHARE = 0.4  # parte de um núcleo que a procura pelo programa pode usar
 _HOT_SECONDS = 3.0  # quanto tempo procurar o programa depois de cada arquivo suspeito
 _AUTHOR_WAIT_SECONDS = 1.5  # quanto esperar pelo programa depois de já haver dano suficiente
+# Leem documentos e gravam dados cifrados em outra pasta: sobre eles há só o aviso. O nome é fácil de
+# imitar, mas quem o fizer perde apenas a pausa automática
+_BACKUP_PROGRAMS = {"restic", "borg", "borgmatic", "duplicity", "duplicacy", "deja-dup", "kopia", "rclone", "vorta"}
 _SKIPPED_FOLDERS = {"node_modules", "__pycache__", "venv", "target"}
 
 _CLOSE_WRITE, _MOVED_FROM, _MOVED_TO, _CREATE, _DELETE = 0x8, 0x40, 0x80, 0x100, 0x200
@@ -90,6 +93,13 @@ def parent_pid(pid: int) -> int:
     return int(fields[1]) if fields else 0
 
 
+def _is_backup_program(pid: int) -> bool:
+    try:
+        return Path(f"/proc/{pid}/comm").read_text(encoding="utf-8", errors="replace").strip() in _BACKUP_PROGRAMS
+    except OSError:
+        return False
+
+
 def _has_content(path: str) -> bool:
     try:
         return os.lstat(path).st_size > 0
@@ -104,6 +114,7 @@ class _WriterSampler:
         self._written: dict[int, int] = {}
         self.writers: dict[Inode, set[ProcessRef]] = {}
         self._worked: dict[Inode, set[ProcessRef]] = {}  # vistos avançando no arquivo ou abrindo-o
+        self._readers: dict[str, set[ProcessRef]] = {}  # documento -> quem o tinha aberto para leitura
         self._seen: set[ProcessRef] = set()
         self._active: set[int] = set()  # gravaram algo enquanto eram observados
         self.parents: dict[ProcessRef, ProcessRef] = {}
@@ -141,21 +152,30 @@ class _WriterSampler:
                 flags = int(flags.split()[0], 8)
             except (OSError, IndexError, ValueError):
                 continue
+            document = ""
             if flags & os.O_ACCMODE == os.O_RDONLY:
-                continue
+                try:
+                    document = os.readlink(f"/proc/{pid}/fd/{number}").removesuffix(" (deleted)")
+                except OSError:
+                    continue
+                if not is_document(document):
+                    continue
             ref = ref or process_ref(pid)
             if ref is None:
                 return
+            if ref not in self.parents:
+                parent = process_ref(parent_pid(pid))
+                if parent is not None:
+                    self.parents[ref] = parent
+            if document:
+                self._readers.setdefault(document, set()).add(ref)
+                continue
             inode = (info.st_dev, info.st_ino)
             known = self.writers.setdefault(inode, set())
             is_new = ref in self._seen and ref not in known
             if is_new or int(position.split()[1]) > 0:
                 self._worked.setdefault(inode, set()).add(ref)
             known.add(ref)
-            if ref not in self.parents:
-                parent = process_ref(parent_pid(pid))
-                if parent is not None:
-                    self.parents[ref] = parent
         if ref is not None:
             self._seen.add(ref)
 
@@ -177,7 +197,21 @@ class _WriterSampler:
         parents = Counter(self.parents[ref] for ref in direct if ref in self.parents)
         return [ref for ref, count in parents.items() if count >= 3], True
 
+    def replacers_of(self, lost: set[str], among: Iterable[ProcessRef]) -> list[ProcessRef]:
+        """Quais destes programas leram, eles ou os processos que iniciaram, sobretudo os documentos perdidos.
+
+        Uma cópia de segurança cifrada também lê documentos e grava em outra pasta, mas quase tudo o que ela
+        lê continua no lugar.
+        """
+        gone: Counter[ProcessRef] = Counter()
+        kept: Counter[ProcessRef] = Counter()
+        for path, readers in self._readers.items():
+            programs = readers | {self.parents[ref] for ref in readers if ref in self.parents}
+            (gone if path in lost else kept).update(programs)
+        return [ref for ref in among if gone[ref] >= max(2, kept[ref]) and not _is_backup_program(ref.pid)]
+
     def clear(self) -> None:
+        self._readers.clear()
         self._written.clear()
         self._active.clear()
         self.writers.clear()
@@ -207,9 +241,11 @@ class DocumentWatcher:
         """Falso se a vigia não começou ou se há mais pastas do que o sistema permite acompanhar."""
         return self._watch is None or self._watch.is_complete
 
-    def start(self, folders: Iterable[str]) -> None:
+    def start(self, folders: Iterable[str], *, ignored: str = "") -> None:
+        """``ignored``: o destino das cópias, onde é normal surgirem arquivos cifrados."""
         if not self.active:
-            self._watch = _Watch([os.path.realpath(folder) for folder in folders], self._on_damage)
+            roots = [os.path.realpath(folder) for folder in folders]
+            self._watch = _Watch(roots, self._on_damage, ignored=os.path.realpath(ignored) if ignored else "")
             self._watch.start()
 
     def stop(self) -> None:
@@ -222,11 +258,12 @@ class DocumentWatcher:
 class _Watch(threading.Thread):
     """Uma execução da vigia, com estado só dela."""
 
-    def __init__(self, folders: list[str], on_damage: Callable[[DamageReport], None]) -> None:
+    def __init__(self, folders: list[str], on_damage: Callable[[DamageReport], None], *, ignored: str) -> None:
         super().__init__(name="nodusguard-documents", daemon=True)
         self.ready = threading.Event()
         self.is_complete = True
         self._roots = folders
+        self._ignored = ignored
         self._on_damage = on_damage
         self._stopping = threading.Event()
         self._wake_read, self._wake_write = os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
@@ -242,6 +279,7 @@ class _Watch(threading.Thread):
         self._enough_since: float | None = None
         self._last_count = 0
         self._hot_until = 0.0
+        self._held: DamageReport | None = None  # já há autor e dano, mas talvez dê para ter certeza
 
     def finish(self) -> None:
         self._stopping.set()
@@ -287,7 +325,7 @@ class _Watch(threading.Thread):
                 interval = max(_MIN_SAMPLE_INTERVAL, cost * (1 / _MAX_SAMPLE_SHARE - 1))
             if events:
                 self._read_events()
-            if self._scrambled:
+            if self._scrambled or self._held is not None:
                 self._evaluate()
 
     def _watch_tree(self, top: str) -> None:
@@ -302,6 +340,8 @@ class _Watch(threading.Thread):
                 self.is_complete = False
                 return
             folder = queue.popleft()
+            if folder == self._ignored:
+                continue
             watch = _libc.inotify_add_watch(self._handle, os.fsencode(folder), _MASK)
             if watch < 0:
                 if ctypes.get_errno() == errno.ENOSPC:  # acabou a cota de pastas do sistema
@@ -420,17 +460,33 @@ class _Watch(threading.Thread):
         self._last_count = len(damaged)
         if len(damaged) < MIN_DAMAGED:
             self._enough_since = None
+            if self._held is not None:  # os arquivos novos já saíram dali, mas os documentos se perderam
+                self._deliver(self._held)
             return
         self._enough_since = self._enough_since or now
         authors, is_certain = self._sampler.authors(inode for _at, inode in self._scrambled.values())
+        if is_certain and not is_close:
+            # Cofres cifrados gravam assim quando o usuário move documentos para eles; quem também leu
+            # os originais é quem os está trocando
+            replacers = self._sampler.replacers_of({*damaged, *self._removed}, authors)
+            if replacers:
+                authors = replacers
+            else:
+                is_certain = False
+                if authors:
+                    self._held = DamageReport(damaged, authors)
         if not (authors and is_certain) and now - self._enough_since < _AUTHOR_WAIT_SECONDS:
             return
+        self._deliver(DamageReport(damaged, authors, is_certain))
+
+    def _deliver(self, report: DamageReport) -> None:
         for forgotten in (self._scrambled, self._removed, self._created, self._moving, self._old_names, self._sampler):
             forgotten.clear()
         self._enough_since = None
+        self._held = None
         self._last_count = 0
         self._hot_until = 0.0
         try:
-            self._on_damage(DamageReport(damaged, authors, is_certain and is_close))
+            self._on_damage(report)
         except Exception:  # noqa: BLE001 - uma falha ao avisar não pode encerrar a vigia
             logging.getLogger(__name__).exception("Falha ao tratar documentos embaralhados")
