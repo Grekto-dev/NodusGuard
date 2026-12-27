@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-27
+
 ### Changed
 - **The ransomware watch identifies the responsible program in more cases.** It can now also recognize a program that reads each document whole and replaces it with a scrambled file, one that changes a single file every few seconds, and a script that starts other programs for each file. Before, these mostly only raised an alert, even with automatic pausing chosen. An attack that finishes in under a second may still only raise an alert.
 - **The search for the program is much lighter.** One suspicious document used to take about a second of processor time; it now takes less than a tenth of that. The first look is also quicker on a PC with many open programs, which leaves less time for files to change before the pause. Extracting thousands of unreadable files no longer keeps the processor busy.
