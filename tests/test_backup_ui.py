@@ -370,6 +370,9 @@ for paper in papers: paper.write_text("texto comum\n" * 400)
 ctrl.config_store.update(pause_policy="auto_pause", do_not_disturb=True); win.sync_document_watcher()
 assert win.document_watcher.active and win.document_watcher.ready.wait(10)
 code = "import os,sys,time\nfor p in sys.argv[1:]:\n f=open(p,'r+b',buffering=0); f.write(os.urandom(2400)); time.sleep(.04); f.write(os.urandom(2400)); f.close()\ntime.sleep(60)"
+from mintsec.services import containment
+send = containment._send  # um engano da vigia não pode pausar um programa de verdade de quem roda o teste
+containment._send = lambda ref, number: ref.pid == program.pid and send(ref, number)
 program = subprocess.Popen([sys.executable, "-c", code, *map(str, papers)])
 assert pump(lambda: any(p.kind == "paused_app" for p in ctrl.pending_store.list_open()), 15)
 assert process_state(program.pid) == "T"

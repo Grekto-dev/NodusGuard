@@ -195,11 +195,11 @@ class ContainmentService:
             def _extend(current: PendingDecision) -> None:
                 if is_new_episode:
                     current.metadata.pop("notified", None)  # o aviso ficou aberto e aconteceu de novo
-                total = int(current.metadata.get("total") or 0) + len(report.paths)
+                others = [path for path in report.paths if path not in current.affected_paths]
+                total = int(current.metadata.get("total") or 0) + len(others)
                 current.metadata["total"] = total
                 current.evidence = _describe(total)
-                room = MAX_LISTED_PATHS - len(current.affected_paths)
-                current.affected_paths += [p for p in report.paths if p not in current.affected_paths][:room]
+                current.affected_paths += others[: MAX_LISTED_PATHS - len(current.affected_paths)]
                 old = current.metadata.get("processes") or []
                 new = [[ref.pid, ref.started] for ref in processes]
                 current.metadata["processes"] = old + [ref for ref in new if ref not in old]

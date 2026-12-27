@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **The ransomware watch identifies the responsible program in more cases.** It can now also recognize a program that reads each document whole and replaces it with a scrambled file, one that changes a single file every few seconds, and a script that starts other programs for each file. Before, these mostly only raised an alert, even with automatic pausing chosen. An attack that finishes in under a second may still only raise an alert.
+- **The search for the program is much lighter.** One suspicious document used to take about a second of processor time; it now takes less than a tenth of that. The first look is also quicker on a PC with many open programs, which leaves less time for files to change before the pause. Extracting thousands of unreadable files no longer keeps the processor busy.
+- Encrypting your own documents in a loop and deleting the originals, for example with `gpg`, looks exactly like an attack and is now more likely to be paused. Resume the application to let it finish.
+
+### Fixed
+- Several cases in which a program that only happened to deal with the same documents was paused in place of, or along with, the one damaging them: programs that keep documents open for writing, add lines to log files, or receive files into a folder while something else deletes documents from it, such as `rsync` and `wget`.
+- Cleaning a folder and writing its documents again right away, as website generators do, no longer raises an alert or pauses the generator. Neither does renaming a folder that holds documents and unreadable files.
+- Debian packages, web fonts, files locked by `git-crypt`, less common compressed formats such as `lzip`, and the later volumes of a split archive are no longer mistaken for scrambled data. Deleting several documents and then downloading a few packages could raise a false alert.
+- A document that is renamed more than once before being scrambled, or renamed and then erased once a scrambled copy exists, is no longer missed.
+- An alert with up to 200 documents no longer counts the same one twice.
+- An alert with no program identified is no longer recorded as certain about who caused it.
+- A momentary lack of system resources during the search no longer stops the watch for up to a minute.
+- The watch no longer keeps growing in memory while many files are created, renamed and deleted.
+
 ## [0.5.1] - 2026-12-26
 
 ### Added

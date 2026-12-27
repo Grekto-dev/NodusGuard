@@ -6,11 +6,13 @@ import math
 import os
 import re
 import stat
+import zlib
 from collections import Counter
 
 _SAMPLE_BYTES = 4096
 _MIN_BYTES = 128  # menos que isso não dá para distinguir de texto curto
 _BASE64_RE = re.compile(rb"[A-Za-z0-9+/=_\-\s]+")
+_VOLUME_RE = re.compile(r"zip$|[a-z]{2}$|[0-9]{2,5}$")
 
 _ZIP = b"PK"
 _OLE = b"\xd0\xcf\x11\xe0"  # Office antigo e documentos modernos protegidos por senha
@@ -59,6 +61,20 @@ _KNOWN_STARTS = tuple({start for starts in _STARTS.values() for start in starts 
     b"wvpk",
     b"MAC ",
     b"MPCK",
+    b"!<arch>\n",  # pacotes .deb
+    b"wOFF",  # fontes para a web
+    b"wOF2",
+    b"\0\0\0\x0cjP  ",  # JPEG 2000
+    b"\x5d\0\0",  # LZMA
+    b"LZIP",
+    b"\x1f\x9d",  # compress
+    b"\x89LZO",
+    b"\x0b\x77",  # AC-3
+    b"\x7f\xfe\x80\x01",  # DTS
+    b"TTA1",
+    b"caff",  # Core Audio
+    b"FORM",  # AIFF
+    b"\0GITCRYPT\0",  # o git-crypt mantém os nomes dos documentos que tranca
 )
 
 
@@ -71,18 +87,45 @@ def is_document(path: str) -> bool:
     return extension(path) in _STARTS
 
 
-def _is_media(sample: bytes) -> bool:
-    """MP4, M4A, HEIC e AVIF levam a marca depois do tamanho; MP3 sem etiqueta começa por um quadro."""
-    return sample[4:8] == b"ftyp" or (sample[0] == 0xFF and sample[1] & 0xE0 == 0xE0)
+def _is_known(sample: bytes) -> bool:
+    """Formato comprimido legítimo.
+
+    MP4, M4A, HEIC e AVIF levam a marca depois do tamanho; tar, depois do nome; MP3 sem etiqueta começa por um quadro.
+    """
+    if sample.startswith(_KNOWN_STARTS) or sample[4:8] == b"ftyp" or sample[257:262] == b"ustar":
+        return True
+    return sample[:1] == b"\xff" and sample[1:2] >= b"\xe0"
+
+
+def _is_text(sample: bytes) -> bool:
+    """Texto comum, com ou sem acentos. Dados cifrados só são texto válido quando escritos em base64."""
+    if sample.isascii():
+        return b" " in sample or b"<" in sample or b"{" in sample
+    try:
+        sample.decode()
+    except UnicodeDecodeError as exc:
+        return exc.start >= len(sample) - 3  # a amostra terminou no meio de um caractere
+    return True
+
+
+def _is_incompressible(sample: bytes) -> bool:
+    """Nem o código de Huffman encurta: é o caso dos dados cifrados, e custa bem menos do que contar os bytes aqui.
+
+    É mais exigente do que a conta. Só serve para amostras cheias: nas menores, pesa o cabeçalho do formato.
+    """
+    packer = zlib.compressobj(1, zlib.DEFLATED, -12, 7, zlib.Z_HUFFMAN_ONLY)
+    return len(packer.compress(sample)) + len(packer.flush()) > len(sample)
 
 
 def is_scrambled(sample: bytes) -> bool:
     """Bytes sem padrão nenhum, como os de dados cifrados, inclusive quando escritos em base64."""
-    if len(sample) < _MIN_BYTES or sample.startswith(_KNOWN_STARTS) or _is_media(sample):
+    if len(sample) < _MIN_BYTES or _is_known(sample):
         return False
-    if sample.isascii() and (b" " in sample or b"<" in sample or b"{" in sample):
-        return False  # texto comum, o caso mais frequente: dispensa a conta
+    if _is_text(sample):
+        return False  # o caso mais frequente: dispensa a conta
     size = len(sample)
+    if size == _SAMPLE_BYTES and _is_incompressible(sample):
+        return True
     entropy = -sum(count / size * math.log2(count / size) for count in Counter(sample).values())
     if entropy > 8 - 255 / (2 * size * math.log(2)) - 0.25:  # o que se espera de bytes aleatórios, com folga
         return True
@@ -103,12 +146,35 @@ def read_sample(path: str) -> bytes:
         os.close(handle)
 
 
+def _starts_as_expected(path: str, sample: bytes) -> bool:
+    return is_document(path) and sample.startswith(_STARTS[extension(path)] or (b"\0\0",))
+
+
 def lost_its_format(path: str, sample: bytes) -> bool:
     """O arquivo tem extensão de documento, mas o conteúdo não é mais daquele tipo."""
-    return is_document(path) and not sample.startswith(_STARTS[extension(path)] or (b"\0\0",)) and is_scrambled(sample)
+    return is_document(path) and not _starts_as_expected(path, sample) and is_scrambled(sample)
+
+
+def _is_next_volume(path: str) -> bool:
+    """Um arquivo dividido (``.7z.002``, ``.z02``, ``.tgz.aab``) só traz a marca do formato no primeiro volume."""
+    match = _VOLUME_RE.search(path)
+    if match is None:
+        return False
+    base, number = path[: match.start()], match[0]
+    if number == "zip":  # é o último volume; os outros são .z01, .z02...
+        first = {"z01"}
+    elif number.isdigit():
+        # O nome dado pela pessoa pode acabar em números, como uma data. E, acabando os números, eles ficam mais
+        # compridos: depois do .99 vem o .100
+        ends = [(start, size) for start in range(len(number) - 1) for size in range(2, len(number) - start + 1)]
+        first = {number[:start] + digit.zfill(size) for start, size in ends for digit in "01"}
+        first.add("001.tmp")  # o 7-Zip só dá o nome definitivo ao primeiro volume no fim
+    else:
+        first = {"aa"}
+    return any(_is_known(read_sample(base + name)) for name in first)
 
 
 def became_scrambled(path: str) -> bool:
     """O arquivo tem conteúdo embaralhado, sem ser de um formato conhecido?"""
     sample = read_sample(path)
-    return is_scrambled(sample) and (not is_document(path) or lost_its_format(path, sample))
+    return not _starts_as_expected(path, sample) and is_scrambled(sample) and not _is_next_volume(path)
