@@ -14,6 +14,7 @@ import errno
 import logging
 import math
 import os
+import random
 import select
 import stat
 import struct
@@ -548,10 +549,12 @@ class _Watch(threading.Thread):
         before = time.thread_time()
         with contextlib.suppress(OSError):  # sem descritores livres, por exemplo: fica para a próxima
             self._sampler.sample(entries)
-        rest = (time.thread_time() - before) * (1 / _MAX_SAMPLE_SHARE - 1)
-        self._may_look_at = time.monotonic() + rest
+        now, rest = time.monotonic(), (time.thread_time() - before) * (1 / _MAX_SAMPLE_SHARE - 1)
         self._interval = max(self._interval, rest)
-        self._next_look = time.monotonic() + self._interval
+        # Num ritmo fixo, todas as olhadas podem cair no mesmo ponto do ciclo do ataque, com o arquivo já fechado
+        variation = random.uniform(0.5, 1.5)
+        self._may_look_at = now + rest * variation
+        self._next_look = now + self._interval * variation
         if self._next_look >= self._hot_until:
             self._next_look = math.inf
         self._interval *= 3

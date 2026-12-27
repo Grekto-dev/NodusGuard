@@ -6,6 +6,7 @@ Os "ataques" são pequenos roteiros que só gravam bytes aleatórios nos arquivo
 from __future__ import annotations
 
 import contextlib
+import math
 import os
 import random
 import shutil
@@ -18,6 +19,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest import mock
 
@@ -689,8 +691,9 @@ class WatcherTests(WatcherCase):
         lost: list[document_watch._Scrambled] = []
         sampler = document_watch._WriterSampler()
         sampler.sample()
-        # Sorteados: outra execução deste teste, ao mesmo tempo, gravaria as mesmas quantidades
-        for number, size in enumerate(random.sample(range(3000, 12_000), 4)):
+        # Sorteados: outra execução deste teste, ao mesmo tempo, gravaria as mesmas quantidades. Com menos de 4800
+        # bytes, ler 1200 a menos seria justamente a conta do base64
+        for number, size in enumerate(random.sample(range(5000, 12_000), 4)):
             amounts = {
                 "autor": size - 24,
                 "autor em base64": size * 3 // 4 - 24,
@@ -1269,6 +1272,7 @@ class WatcherTests(WatcherCase):
         with (
             mock.patch.object(document_watch._WriterSampler, "sample", _burn),
             mock.patch.object(watch, "_damage", _burn),
+            mock.patch.object(document_watch.random, "uniform", return_value=1.0),
         ):
             start = time.monotonic()
             watch._look_for_author()
@@ -1277,6 +1281,25 @@ class WatcherTests(WatcherCase):
             watch._evaluate()
             self.assertGreater(watch._may_evaluate_at - start, 0.03 / document_watch._MAX_EVALUATION_SHARE - 0.005)
             self.assertGreaterEqual(watch._next_look, watch._may_look_at, "nem uma perda nova passa do limite")
+
+    def test_the_looks_do_not_fall_into_step_with_the_attack(self) -> None:
+        """Num ritmo fixo, elas podem cair sempre no mesmo ponto do ciclo dele, com o arquivo já fechado."""
+        watch, cost = self._idle_watch(), 0.03
+        waits = []
+        for extreme in (min, max):  # a menor e a maior espera que o sorteio pode dar
+            clock = SimpleNamespace(monotonic=lambda: 1000.0, thread_time=mock.Mock(side_effect=(0.0, cost)))
+            watch._interval, watch._hot_until = 0.0, math.inf
+            with (
+                mock.patch.object(document_watch, "time", clock),
+                mock.patch.object(document_watch._WriterSampler, "sample"),
+                mock.patch.object(document_watch.random, "uniform", extreme),
+            ):
+                watch._look_for_author()
+            waits.append((watch._may_look_at - 1000.0, watch._next_look - 1000.0))
+        for shortest, longest in zip(*waits, strict=True):
+            self.assertGreater(longest, 2 * shortest)
+            on_average = cost / (cost + (shortest + longest) / 2)
+            self.assertAlmostEqual(on_average, document_watch._MAX_SAMPLE_SHARE, msg="o limite vale na média")
 
     def test_what_is_known_of_a_file_survives_closing_and_renaming(self) -> None:
         watch = self._idle_watch()
