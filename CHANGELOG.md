@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.3] - 2026-12-28
+
 ### Added
 - **The tray icon tooltip tells what NodusGuard is doing**, also while the window is minimized or closed: a scan and its percentage, virus definition updates, backups, the countdown to suspend or shut down, and other tasks.
 
