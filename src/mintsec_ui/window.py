@@ -8,7 +8,7 @@ import gc
 import os
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import gi
 
@@ -510,6 +510,7 @@ class SuiteWindow(Gtk.ApplicationWindow):
 
         if getattr(self, "tray", None) is not None:
             self.tray.apply_language()
+            self.sync_tray_activity()  # as linhas da verificação e do "e mais" no idioma novo
 
         self.refresh_all(force=False)
 
@@ -655,9 +656,23 @@ class SuiteWindow(Gtk.ApplicationWindow):
         self.activity_progress.pulse()
         return True
 
+    def sync_tray_activity(self) -> None:
+        """Repete na dica do ícone da bandeja o que está em andamento, com a janela aberta ou não."""
+        if self._destroyed or getattr(self, "tray", None) is None:
+            return
+        scans_page = getattr(self, "scans_page", None)
+        lines = [line] if scans_page is not None and (line := scans_page.tray_activity()) else []
+        for task in self._active_tasks.values():
+            if task["category"] == "refresh":
+                continue  # conferência rotineira de poucos segundos, após quase toda ação
+            text, fraction = task["label"], task["fraction"]
+            lines.append(f"{text} {round(min(1.0, fraction) * 100)}%" if fraction else text)
+        self.tray.set_activity(lines)
+
     def _render_activity_bar(self) -> None:
         if self._destroyed:
             return
+        self.sync_tray_activity()
         if not self._active_tasks:
             self._stop_activity_pulse()
             self.activity_bar.hide()
@@ -798,6 +813,7 @@ class SuiteWindow(Gtk.ApplicationWindow):
             self.active_scan_btn.show()
         else:
             self.active_scan_btn.hide()
+        self.sync_tray_activity()
 
     def _schedule_async_refresh(self, *, force: bool = False) -> None:
         if self._destroyed:
@@ -1179,12 +1195,30 @@ class SuiteWindow(Gtk.ApplicationWindow):
 
         run_ui_task(
             self,
-            lambda: self.controller.antimalware.run_scan(scope="quick", initiated_by="schedule"),
+            lambda on_progress: self._scan_in_background(on_progress, scope="quick"),
             on_success=_finished,
             on_error=_finished,
             activity_label=tr("win.activity_auto_scan"),
             category="antimalware",
+            pass_progress=True,
+            start_fraction=None,
         )
+
+    def _scan_in_background(
+        self, on_progress: Callable[[int, int, str], None] | None, **scan: Any
+    ) -> ScanResult:
+        """Verificação sem a página de verificações, informando cada ponto percentual."""
+        if on_progress is not None:
+            last = [0]
+
+            def _stats(stats: dict[str, Any]) -> None:
+                percent = int(stats.get("percent", 0.0))
+                if stats.get("phase") == "scanning" and percent > last[0]:
+                    last[0] = percent
+                    on_progress(percent, 100, "")
+
+            scan["on_stats"] = _stats
+        return self.controller.antimalware.run_scan(initiated_by="schedule", **scan)
 
     # --- Avisos na tela, downloads, dispositivos externos e versão nova ---
 
@@ -1395,11 +1429,13 @@ class SuiteWindow(Gtk.ApplicationWindow):
 
         run_ui_task(
             self,
-            lambda: self.controller.antimalware.run_scan(scope="download", paths=paths, initiated_by="schedule"),
+            lambda on_progress: self._scan_in_background(on_progress, scope="download", paths=paths),
             on_success=_finished,
             on_error=_finished,
             activity_label=tr("win.activity_download_scan"),
             category="antimalware",
+            pass_progress=True,
+            start_fraction=None,
         )
         return True
 

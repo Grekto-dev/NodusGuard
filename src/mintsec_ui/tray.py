@@ -23,6 +23,7 @@ _TRAY_FILES = {
     "alert": "nodusguard_tray_alert.png",
     "paused": "nodusguard_tray_paused.png",
 }
+_MAX_ACTIVITY_LINES = 4
 _TRAY_ICON_NAMES = {
     "ok": "nodusguard_tray_ok",
     "alert": "nodusguard_tray_alert",
@@ -60,7 +61,8 @@ class NodusGuardTray:
         self._last_dnd = False
         self._last_game_mode = False
         self._last_rec_count = 0
-        self._last_emitted_sig: tuple[str, str, str, str] | None = None
+        self._activity: tuple[str, ...] = ()
+        self._emitted: tuple[object, str | None] = (None, None)  # (ícone, texto) já enviados
 
         self.menu = Gtk.Menu()
         self.item_open = Gtk.MenuItem(label=tr("tray.open"))
@@ -254,19 +256,40 @@ class NodusGuardTray:
         finally:
             self._syncing = False
 
-        tooltip = self._build_tooltip(health, rec_count)
-        icon_path, icon_name = self._resolve_icon_target(health)
-        emit_sig = (health, icon_path, icon_name, tooltip)
-        if emit_sig == self._last_emitted_sig:
-            return
-        self._last_emitted_sig = emit_sig
+        self._emit()
 
+    def set_activity(self, lines: list[str]) -> None:
+        """Mostra na dica do ícone o que o aplicativo está fazendo agora (vazio quando parado)."""
+        shown = lines[:_MAX_ACTIVITY_LINES]
+        if len(lines) > len(shown):
+            shown.append(tr("tray.more", count=len(lines) - len(shown)))
+        if tuple(shown) != self._activity:
+            self._activity = tuple(shown)
+            self._emit()
+
+    def _emit(self) -> None:
+        """Envia à bandeja só o que mudou: o texto muda a cada ponto percentual, o ícone quase nunca."""
+        health = self._last_health
+        base = self._build_tooltip(health, self._last_rec_count)
+        icon = self._resolve_icon_target(health)
+        last_icon, last_text = self._emitted
         if self._xapp_icon is not None:
-            self._xapp_icon.set_icon_name(icon_path)
-            self._xapp_icon.set_tooltip_text(tooltip)
+            # A bandeja do Cinnamon lê o texto como marcação: "&" e "<" o deixariam em branco
+            text = "\n".join((base, *self._activity)).replace("&", "＆").replace("<", "‹")
+            if icon != last_icon:
+                self._xapp_icon.set_icon_name(icon[0])
+            if text != last_text:
+                self._xapp_icon.set_tooltip_text(text)
         elif self._indicator is not None:
-            self._indicator.set_icon_full(icon_name, tooltip)
-            self._indicator.set_title(tooltip)
+            text = " · ".join((base, *self._activity))
+            icon = (*icon, base)  # aqui a descrição do ícone vai junto e precisa acompanhar
+            if icon != last_icon:
+                self._indicator.set_icon_full(icon[1], base)
+            if text != last_text:
+                self._indicator.set_title(text)
+        else:
+            return
+        self._emitted = (icon, text)
 
     def destroy(self) -> None:
         """Oculta e libera o ícone de bandeja no encerramento."""

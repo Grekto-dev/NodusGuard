@@ -40,7 +40,7 @@ def summarize_scan_result(result: ScanResult) -> str:
         return tr(
             "scans.incomplete_status",
             items=result.items_scanned,
-            unverified=len(result.unverified_items),
+            unverified=result.unverified_count,
         )
     if result.items_unchanged:
         return tr(
@@ -730,6 +730,7 @@ class ScansPage(Gtk.Box):
             )
         except Exception:  # noqa: BLE001
             pass
+        self.app_window.sync_tray_activity()
 
     def cancel_scan(self) -> None:
         if self._cancel_event is not None:
@@ -745,6 +746,7 @@ class ScansPage(Gtk.Box):
                     self.app_window.controller.log_event("WARNING", "scans", tr("scans.log_cancelled"), source="clamscan")
                 except Exception:  # noqa: BLE001
                     pass
+        self.app_window.sync_tray_activity()
 
     def _apply_stats_ui(self, stats: dict[str, Any]) -> None:
         phase = str(stats.get("phase", "scanning"))
@@ -815,6 +817,7 @@ class ScansPage(Gtk.Box):
             self.post_action_countdown_lbl.set_text(
                 tr("scans.post_countdown_shutdown", secs=self._post_action_remaining)
             )
+        self.app_window.sync_tray_activity()
 
     def cancel_post_action_countdown(self, *, notify_status: bool = False) -> None:
         if self._post_action_timer_id is not None:
@@ -826,6 +829,7 @@ class ScansPage(Gtk.Box):
         self.post_action_revealer.set_reveal_child(False)
         if notify_status and was_pending:
             self.scan_status_lbl.set_text(tr("scans.post_cancelled_note"))
+        self.app_window.sync_tray_activity()
 
     def _start_post_action_countdown(self, action: str) -> None:
         if action not in {"suspend", "shutdown"}:
@@ -924,6 +928,33 @@ class ScansPage(Gtk.Box):
             self._start_post_action_countdown(selected_post_action)
         return False
 
+    def _scroll_to(self, widget: Gtk.Widget) -> bool:
+        """Leva o botão ao alto da janela, para a lista aberta abaixo dele ficar à vista."""
+        if not self.app_window._destroyed and widget.get_parent() is not None:
+            point = widget.translate_coordinates(self.app_window.stack, 0, 0)
+            if point is not None:
+                vadj = self.app_window.scroller.get_vadjustment()
+                vadj.set_value(min(point[1], vadj.get_upper() - vadj.get_page_size()))
+        return False
+
+    def tray_activity(self) -> str | None:
+        """O que a página está fazendo, em uma linha para a dica do ícone da bandeja."""
+        if self._post_action_pending == "suspend":
+            return tr("tray.suspend_in", secs=self._post_action_remaining)
+        if self._post_action_pending == "shutdown":
+            return tr("tray.shutdown_in", secs=self._post_action_remaining)
+        if not self._scanning:
+            return None
+        if self._cancel_event is not None and self._cancel_event.is_set():
+            return tr("tray.scan_cancelling")
+        stats = self._last_stats or {}
+        percent = round(stats.get("percent", 0.0))  # como a barra, que usa "{pct:.0f}"
+        if self._paused:
+            return tr("tray.scan_paused", pct=percent)
+        if stats.get("phase", "counting") == "counting":
+            return tr("tray.scan_counting")
+        return tr("tray.scan_running", pct=percent)
+
     def _render_scan_error(self, msg: str) -> None:
         clear_container(self.result_box)
         card = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
@@ -939,7 +970,7 @@ class ScansPage(Gtk.Box):
         clear_container(self.result_box)
 
         if result.unverified_items:
-            unv_btn = Gtk.Button(label=tr("scans.unverified_btn", count=len(result.unverified_items)))
+            unv_btn = Gtk.Button(label=tr("scans.unverified_btn", count=result.unverified_count))
             set_accessible(
                 unv_btn,
                 tr("scans.unverified_a11y"),
@@ -947,18 +978,26 @@ class ScansPage(Gtk.Box):
             )
             unv_list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
             unv_list.get_style_context().add_class("mintsec-card")
-            unv_list.set_no_show_all(True)
-            for item in result.unverified_items[:25]:
-                lbl = Gtk.Label(label=f"{display_path(item['path'])} — {localize_text(display_path(item['reason']))}", xalign=0.0)
+            texts = [
+                f"{display_path(item['path'])} — {localize_text(display_path(item['reason']))}"
+                for item in result.listed_unverified_items[:_MAX_FINDINGS_SHOWN]
+            ]
+            if result.unverified_count > len(texts):
+                texts.append(tr("scans.more_unverified", count=result.unverified_count - len(texts)))
+            for text in texts:
+                lbl = Gtk.Label(label=text, xalign=0.0)
                 lbl.set_line_wrap(True)
+                lbl.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
                 lbl.get_style_context().add_class("mintsec-muted")
+                lbl.show()
                 unv_list.pack_start(lbl, False, False, 0)
+            # Fechada até o clique: o show_all() da área de resultados não pode abri-la
+            unv_list.set_no_show_all(True)
 
             def _toggle(_b: Gtk.Button) -> None:
+                unv_list.set_visible(not unv_list.get_visible())
                 if unv_list.get_visible():
-                    unv_list.hide()
-                else:
-                    unv_list.show_all()
+                    GLib.idle_add(self._scroll_to, unv_btn)
 
             unv_btn.connect("clicked", _toggle)
             self.result_box.pack_start(unv_btn, False, False, 0)

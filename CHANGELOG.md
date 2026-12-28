@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **The tray icon tooltip tells what NodusGuard is doing**, also while the window is minimized or closed: a scan and its percentage, virus definition updates, backups, the countdown to suspend or shut down, and other tasks.
+
+### Fixed
+- **"View unverified items" did nothing.** The list now opens below the button and is brought into view.
+- With more than 200 unverified items, the number shown no longer counts the summary of the remaining ones as a single item.
+
 ## [0.5.2] - 2026-12-27
 
 ### Changed

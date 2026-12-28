@@ -28,6 +28,7 @@ def run_ui_task(
     activity_label: str | None = None,
     category: str = "action",
     pass_progress: bool = False,
+    start_fraction: float | None = 0.0,
 ) -> None:
     """Executa operação longa fora da thread GTK no host real, mantendo testes síncronos."""
     def _invoke_work(on_prog: Callable[[int, int, str], None] | None) -> Any:
@@ -50,7 +51,7 @@ def run_ui_task(
         app_window.begin_activity(
             activity_label,
             category=category,
-            fraction=0.0 if pass_progress else None,
+            fraction=start_fraction if pass_progress else None,
         )
         if activity_label and hasattr(app_window, "begin_activity")
         else None
